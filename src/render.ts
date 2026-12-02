@@ -2,11 +2,13 @@ import { shouldWarnBackup } from "./backup";
 import { categoriesOf } from "./categories";
 import { icons } from "./icons";
 import { formatEUR, sharePercents, sumCents } from "./money";
+import { frequencyLabel, missingPresets, monthlyFixedCents } from "./recurring";
 import { state } from "./state";
-import type { EntrySheet } from "./state";
-import type { Kind, Transaction } from "./types";
-import { dayLabel, monthLabel, parisToday } from "./time";
+import type { EntrySheet, RecurringSheet } from "./state";
+import type { Kind, RecurringItem, Transaction } from "./types";
+import { dayLabel, monthLabel, parisToday, parisWeekStart, weekHeading, weekPhase } from "./time";
 import { formatStamp } from "./time";
+import { dailyAllowanceCents, daysLeftInWeek, discretionarySpent, fixedSpent, weekEnd } from "./week";
 
 let sheetWasOpen = false;
 let stickyObserver: IntersectionObserver | null = null;
@@ -72,12 +74,32 @@ function markup(opening: boolean): string {
     return `<div class="app"><div class="boot"><p class="brand">記帳</p><div class="brand-rule"></div><h1>無法開啟帳本</h1><p>${esc(state.error)}</p></div></div>`;
   }
   const modal = state.sheet || state.dialog ? "is-modal" : "";
+  const page =
+    state.view === "categories"
+      ? categoriesView()
+      : state.view === "settings"
+        ? settingsView()
+        : state.view === "recurring"
+          ? recurringView()
+          : state.period === "week"
+            ? weekView()
+            : monthView();
   return `
-    <div class="app ${modal}" data-ready data-view="${state.view}">
-      ${state.view === "month" ? monthView() : state.view === "categories" ? categoriesView() : settingsView()}
+    <div class="app ${modal}" data-ready data-view="${state.view}" data-period="${state.period}">
+      ${page}
       ${tabs()}
       ${sheetLayer(opening)}
       ${dialogLayer()}
+    </div>
+  `;
+}
+
+function periodToggle(): string {
+  const week = state.period === "week";
+  return `
+    <div class="period-switch" role="group" aria-label="期間">
+      <button type="button" data-action="period" data-period="week" aria-pressed="${week}">週</button>
+      <button type="button" data-action="period" data-period="month" aria-pressed="${!week}">月</button>
     </div>
   `;
 }
@@ -95,6 +117,7 @@ function monthView(): string {
       <header class="top">
         <p class="brand">記帳</p>
         <div class="brand-rule"></div>
+        ${periodToggle()}
         <div class="month-switch">
           <button type="button" class="icon-btn" data-action="prev-month" aria-label="上個月">${icons.chevronLeft}</button>
           <div>
@@ -108,6 +131,116 @@ function monthView(): string {
       ${backupBanner()}
       ${txns.length === 0 ? emptyMonth() : dashboard(txns, today)}
     </main>
+  `;
+}
+
+function weekView(): string {
+  const today = parisToday();
+  const heading = weekHeading(state.week || parisWeekStart(), today);
+  const txns = weekTransactions();
+  const onThisWeek = state.week === parisWeekStart();
+  return `
+    <main class="scroll">
+      <div data-sentinel></div>
+      <header class="top">
+        <p class="brand">記帳</p>
+        <div class="brand-rule"></div>
+        ${periodToggle()}
+        <div class="month-switch">
+          <button type="button" class="icon-btn" data-action="prev-week" aria-label="上週">${icons.chevronLeft}</button>
+          <div>
+            <h1>${heading.title}</h1>
+            <p class="week-range">${heading.detail}</p>
+          </div>
+          <button type="button" class="icon-btn" data-action="next-week" aria-label="下週">${icons.chevronRight}</button>
+        </div>
+        ${onThisWeek ? "" : `<button type="button" class="back-today" data-action="this-week">回到本週</button>`}
+      </header>
+      ${backupBanner()}
+      ${weekSummary(today)}
+      ${txns.length === 0 ? emptyWeek() : weekLedger(txns, today)}
+    </main>
+  `;
+}
+
+function weekTransactions(): Transaction[] {
+  const end = weekEnd(state.week);
+  return state.transactions
+    .filter((transaction) => transaction.date >= state.week && transaction.date <= end)
+    .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
+}
+
+function weekSummary(today: string): string {
+  const spent = discretionarySpent(state.transactions, state.week);
+  const fixed = fixedSpent(state.transactions, state.week);
+  const budget = state.weeklyBudgetCents;
+  const remaining = budget - spent;
+  const over = remaining < 0;
+  const ratio = budget > 0 ? Math.min(spent / budget, 1) : 0;
+  const used = budget > 0 ? Math.round((spent / budget) * 100) : 0;
+  const phase = weekPhase(state.week, today);
+  const days = phase === "current" ? daysLeftInWeek(today, state.week) : phase === "future" ? 7 : 0;
+  const allowance = dailyAllowanceCents(remaining, days);
+  return `
+    <section class="hero week-hero ${over ? "is-over" : ""}">
+      <p class="kicker">${over ? "本週超出" : "本週剩餘"}</p>
+      <p class="hero-amount num ${over ? "is-neg" : ""}">${formatEUR(over ? spent - budget : remaining)}</p>
+      <div class="meter ${over ? "is-over" : ""}" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(used, 100)}" aria-label="本週預算">
+        <div class="meter-fill" style="width:${(ratio * 100).toFixed(1)}%"></div>
+      </div>
+      <div class="budget-foot">
+        <span>已用 ${formatEUR(spent)}</span>
+        <button type="button" class="text-link compact" data-action="edit-weekly-budget">預算 ${formatEUR(budget)}</button>
+      </div>
+      ${dailyCopy(phase, remaining, days, allowance)}
+      ${fixedNote(fixed)}
+    </section>
+  `;
+}
+
+function dailyCopy(phase: "past" | "current" | "future", remaining: number, days: number, allowance: number | null): string {
+  if (phase === "past") return `<p class="gentle">這一週已經結束。</p>`;
+  if (remaining < 0) return `<p class="gentle">已經超出本週可支配的額度。</p>`;
+  if (allowance == null) return `<p class="gentle">${phase === "future" ? "這一週還沒開始。" : "本週可支配的額度已經用完。"}</p>`;
+  const hint = phase === "future" ? "這一週還沒開始" : days <= 1 ? "只剩今天" : `剩下 ${days} 天，含今天`;
+  return `
+    <p class="daily">
+      <span>
+        <span class="kicker">每日可用</span>
+        <span class="hint">${hint}</span>
+      </span>
+      <span class="num">${formatEUR(allowance)}</span>
+    </p>
+  `;
+}
+
+function fixedNote(fixed: number): string {
+  if (fixed > 0) return `<button type="button" class="quiet-link" data-action="nav" data-view="recurring">固定 ${formatEUR(fixed)} 不計入</button>`;
+  if (state.suggestions.fixed === "pending" && state.recurring.length === 0) {
+    return `<button type="button" class="quiet-link" data-action="nav" data-view="recurring">固定支出另計</button>`;
+  }
+  return "";
+}
+
+function weekLedger(txns: Transaction[], today: string): string {
+  const discretionary = txns.filter((transaction) => transaction.kind !== "expense" || transaction.countsInWeeklyBudget !== false);
+  return `
+    ${categoryShare(discretionary)}
+    <section class="section ledger">
+      <h2 class="section-label">明細</h2>
+      ${dayGroups(txns, today, true)}
+    </section>
+  `;
+}
+
+function emptyWeek(): string {
+  return `
+    <div class="empty compact" data-empty>
+      <div class="empty-mark"></div>
+      <h2>這一週還沒有紀錄</h2>
+      <p>午餐、交通，或其他支出，都會從每週預算裡扣。</p>
+      <button type="button" class="btn btn-inline" data-action="add">記一筆</button>
+    </div>
   `;
 }
 
@@ -229,7 +362,7 @@ function categoryShare(txns: Transaction[]): string {
   `;
 }
 
-function dayGroups(txns: Transaction[], today: string): string {
+function dayGroups(txns: Transaction[], today: string, splitFixed = false): string {
   const groups = new Map<string, Transaction[]>();
   for (const transaction of txns) {
     const list = groups.get(transaction.date) ?? [];
@@ -240,21 +373,27 @@ function dayGroups(txns: Transaction[], today: string): string {
     .map(([date, list]) => {
       const label = dayLabel(date, today);
       const expense = sumCents(list.filter((item) => item.kind === "expense").map((item) => item.amountCents));
+      const fixed = sumCents(list.filter((item) => item.kind === "expense" && item.countsInWeeklyBudget === false).map((item) => item.amountCents));
       const income = sumCents(list.filter((item) => item.kind === "income").map((item) => item.amountCents));
-      const subtotal =
-        expense > 0 && income > 0
-          ? `<span><i>支出</i><b class="num">${formatEUR(expense)}</b></span><span><i>收入</i><b class="num">${formatEUR(income)}</b></span>`
-          : expense > 0
-            ? `<span><i>小計</i><b class="num">${formatEUR(expense)}</b></span>`
-            : `<span><i>收入</i><b class="num">${formatEUR(income)}</b></span>`;
+      const counted = expense - fixed;
+      const parts: string[] = [];
+      if (splitFixed && fixed > 0) {
+        if (counted > 0) parts.push(`<span><i>小計</i><b class="num">${formatEUR(counted)}</b></span>`);
+        parts.push(`<span><i>固定</i><b class="num">${formatEUR(fixed)}</b></span>`);
+      } else if (expense > 0) {
+        parts.push(`<span><i>${income > 0 ? "支出" : "小計"}</i><b class="num">${formatEUR(expense)}</b></span>`);
+      }
+      if (income > 0) parts.push(`<span><i>收入</i><b class="num">${formatEUR(income)}</b></span>`);
+      const subtotal = parts.join("");
       const items = list
         .map((transaction) => {
           const name = state.categories.find((category) => category.id === transaction.categoryId)?.name ?? "未分類";
           const amount = `${transaction.kind === "income" ? `<span class="plus">+</span>` : ""}${formatEUR(transaction.amountCents)}`;
+          const fixed = transaction.countsInWeeklyBudget === false;
           return `
             <button type="button" class="txn" data-action="edit-txn" data-id="${esc(transaction.id)}" aria-label="${esc(`${name} ${transaction.note} ${formatEUR(transaction.amountCents)}`)}">
               <span class="txn-main">
-                <span class="txn-cat">${esc(name)}</span>
+                <span class="txn-cat">${esc(name)}${fixed ? `<span class="tag">固定</span>` : ""}</span>
                 ${transaction.note ? `<span class="txn-note">${esc(transaction.note)}</span>` : ""}
               </span>
               <span class="txn-amt num">${amount}</span>
@@ -366,6 +505,8 @@ function settingsView(): string {
       <p class="backup-hint">在 iPhone 的分享畫面選擇「儲存到檔案」，就能放進 iCloud 雲碟。若這台裝置沒有分享，會改為下載 JSON。</p>
       <button type="button" class="btn-ghost backup-restore" data-action="import">從備份還原</button>
       <div class="settings-list">
+        <button type="button" data-action="nav" data-view="recurring"><span>固定支出</span><span>${recurringSummary()}</span></button>
+        <button type="button" data-action="edit-weekly-budget"><span>每週預算</span><span class="num">${formatEUR(state.weeklyBudgetCents)}</span></button>
         <div class="settings-row"><span>上次備份</span><span>${esc(backedUp)}</span></div>
         <button type="button" data-action="export-csv">匯出 CSV</button>
       </div>
@@ -375,13 +516,102 @@ function settingsView(): string {
   `;
 }
 
+function recurringSummary(): string {
+  const active = state.recurring.filter((item) => item.active).length;
+  if (state.recurring.length === 0) return "尚未設定";
+  return active === state.recurring.length ? `${active} 項` : `${active} 項進行中`;
+}
+
+function recurringView(): string {
+  const pending = state.suggestions.fixed === "pending" ? missingPresets(state.recurring) : [];
+  return `
+    <main class="scroll">
+      <div data-sentinel></div>
+      <header class="top">
+        <p class="brand">記帳</p>
+        <div class="brand-rule"></div>
+      </header>
+      <button type="button" class="back-link" data-action="nav" data-view="settings">${icons.chevronLeft}<span>設定</span></button>
+      <h1 class="page-title">固定支出</h1>
+      <p class="page-lead">到了日期會自動記上一筆，不會重複。這些項目預設不從每週預算裡扣。</p>
+      ${state.recurring.length ? fixedTotal(state.recurring) : ""}
+      ${pending.length ? fixedOffer(pending) : ""}
+      ${state.recurring.length ? `<section class="section"><h2 class="section-label">已設定</h2>${state.recurring.map((item) => recurringRow(item)).join("")}</section>` : ""}
+      <button type="button" class="btn-ghost recur-add" data-action="add-recurring">自己新增</button>
+    </main>
+  `;
+}
+
+function fixedTotal(items: RecurringItem[]): string {
+  const weekly = items.some((item) => item.active && item.frequency === "weekly");
+  return `
+    <section class="fixed-total">
+      <div>
+        <p class="kicker">每月約</p>
+        <p class="fixed-total-amt num">${formatEUR(monthlyFixedCents(items))}</p>
+      </div>
+      <p class="hint">${weekly ? "進行中的項目。每週的按一年 52 週換算。" : "進行中的每月固定支出。"}</p>
+    </section>
+  `;
+}
+
+function fixedOffer(presets: readonly { key: string; name: string; amountCents: number; frequency: RecurringItem["frequency"] }[]): string {
+  const rows = presets
+    .map(
+      (preset) => `
+        <li>
+          <span>${esc(preset.name)}</span>
+          <span class="num">${frequencyLabel(preset.frequency)} ${formatEUR(preset.amountCents)}</span>
+        </li>
+      `,
+    )
+    .join("");
+  const preview = presets.map((preset) => ({ ...preset, active: true }));
+  return `
+    <section class="suggest">
+      <p class="kicker">可以一次加入</p>
+      <h2>這些固定支出</h2>
+      <ul class="preset-lines">${rows}</ul>
+      <p class="preset-sum"><span>每月約</span><span class="num">${formatEUR(monthlyFixedCents(preview))}</span></p>
+      <p>都不計入每週預算。健身房從本週一開始，其餘從今天開始。</p>
+      <div class="suggest-actions">
+        <button type="button" class="btn" data-action="accept-fixed">全部加入</button>
+        <button type="button" class="btn-ghost" data-action="dismiss-fixed">先不要</button>
+      </div>
+    </section>
+  `;
+}
+
+function recurringRow(item: RecurringItem): string {
+  const category = state.categories.find((entry) => entry.id === item.categoryId)?.name ?? "未分類";
+  const status = `${item.countsInWeeklyBudget ? "計入每週預算" : "不計入每週預算"}${item.active ? "" : " · 已暫停"}`;
+  return `
+    <article class="recur">
+      <div class="recur-top">
+        <div>
+          <p class="recur-name">${esc(item.name)}</p>
+          <p class="recur-meta">${frequencyLabel(item.frequency)} · <span class="num">${formatEUR(item.amountCents)}</span> · ${esc(category)}</p>
+          <p class="recur-meta">${status}</p>
+        </div>
+        <button type="button" class="switch" data-action="toggle-recur" data-id="${esc(item.id)}" aria-pressed="${item.active}" aria-label="${item.active ? "暫停" : "啟用"}${esc(item.name)}"><span></span></button>
+      </div>
+      <div class="recur-actions">
+        <button type="button" class="row-action" data-action="toggle-recur-count" data-id="${esc(item.id)}">${item.countsInWeeklyBudget ? "改為不計入" : "改為計入"}</button>
+        <button type="button" class="row-action" data-action="edit-recur" data-id="${esc(item.id)}">修改</button>
+      </div>
+    </article>
+  `;
+}
+
 function showQuickAdd(): boolean {
-  return !(state.view === "month" && !state.transactions.some((transaction) => transaction.date.startsWith(state.month)));
+  if (state.view !== "month") return true;
+  if (state.period === "week") return weekTransactions().length > 0;
+  return state.transactions.some((transaction) => transaction.date.startsWith(state.month));
 }
 
 function tabs(): string {
   const item = (view: "month" | "categories" | "settings", label: string, icon: string) => {
-    const current = state.view === view ? `aria-current="page"` : "";
+    const current = state.view === view || (view === "settings" && state.view === "recurring") ? `aria-current="page"` : "";
     return `<button type="button" class="tab" data-action="nav" data-view="${view}" ${current}>${icon}<span>${label}</span></button>`;
   };
   const add = showQuickAdd()
@@ -389,7 +619,7 @@ function tabs(): string {
     : "";
   return `
     <nav class="tabs" aria-label="主要">
-      ${item("month", "本月", icons.ledger)}
+      ${item("month", "總覽", icons.ledger)}
       ${item("categories", "分類", icons.tags)}
       ${item("settings", "設定", icons.settings)}
       ${add}
@@ -401,7 +631,14 @@ function sheetLayer(opening: boolean): string {
   if (!state.sheet) return "";
   const sheetClass = opening ? "sheet anim" : "sheet is-open";
   const backClass = opening ? "backdrop anim" : "backdrop is-open";
-  const body = state.sheet.type === "entry" ? entrySheet(state.sheet) : budgetSheet();
+  const body =
+    state.sheet.type === "entry"
+      ? entrySheet(state.sheet)
+      : state.sheet.type === "budget"
+        ? budgetSheet()
+        : state.sheet.type === "weekly-budget"
+          ? weeklyBudgetSheet()
+          : recurringSheet(state.sheet);
   return `<div class="overlay sheet-layer"><div class="${backClass}" data-action="close-sheet"></div><div class="${sheetClass}" role="dialog" aria-modal="true">${body}</div></div>`;
 }
 
@@ -438,6 +675,76 @@ function entrySheet(sheet: EntrySheet): string {
     <p class="form-error" role="alert">${esc(sheet.error)}</p>
     <button type="button" class="btn" data-action="save-entry">儲存</button>
     ${sheet.mode === "edit" ? `<button type="button" class="btn-quiet" data-action="ask-delete-txn">刪除這筆紀錄</button>` : ""}
+  `;
+}
+
+function weeklyBudgetSheet(): string {
+  if (state.sheet?.type !== "weekly-budget") return "";
+  return `
+    <div class="grabber"></div>
+    <div class="sheet-bar">
+      <h2>每週預算</h2>
+      <button type="button" data-action="close-sheet">關閉</button>
+    </div>
+    <div class="amount-field">
+      <span class="ccy">€</span>
+      <input data-field="amount" data-open-focus inputmode="decimal" enterkeyhint="done" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0,00" aria-label="每週預算" value="${esc(state.sheet.amount)}" />
+    </div>
+    <p class="helper">這是每週可支配的支出，會一直沿用。固定訂閱可以另計，不從這裡扣。</p>
+    <p class="form-error" role="alert">${esc(state.sheet.error)}</p>
+    <button type="button" class="btn" data-action="save-weekly-budget">儲存</button>
+  `;
+}
+
+function recurringSheet(sheet: RecurringSheet): string {
+  const chips = categoriesOf(state.categories, "expense")
+    .map((category) => {
+      const pressed = category.id === sheet.categoryId ? "true" : "false";
+      return `<button type="button" class="chip" data-action="pick-cat" data-id="${esc(category.id)}" aria-pressed="${pressed}">${esc(category.name)}</button>`;
+    })
+    .join("");
+  const focusName = sheet.name.trim().length === 0;
+  return `
+    <div class="grabber"></div>
+    <div class="sheet-bar">
+      <h2>${sheet.mode === "create" ? "固定支出" : "修改固定支出"}</h2>
+      <button type="button" data-action="close-sheet">關閉</button>
+    </div>
+    <label class="field">
+      <span>名稱</span>
+      <input data-field="name" ${focusName ? "data-open-focus" : ""} maxlength="40" autocomplete="off" aria-label="名稱" value="${esc(sheet.name)}" />
+    </label>
+    <div class="amount-field">
+      <span class="ccy">€</span>
+      <input data-field="amount" ${focusName ? "" : "data-open-focus"} inputmode="decimal" enterkeyhint="done" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0,00" aria-label="金額" value="${esc(sheet.amount)}" />
+    </div>
+    <div class="segment" role="group" aria-label="頻率">
+      <button type="button" data-action="recur-freq" data-freq="weekly" aria-pressed="${sheet.frequency === "weekly"}">每週</button>
+      <button type="button" data-action="recur-freq" data-freq="monthly" aria-pressed="${sheet.frequency === "monthly"}">每月</button>
+    </div>
+    <div class="chips">${chips}</div>
+    <label class="field">
+      <span>開始日期</span>
+      <input data-field="date" type="date" value="${esc(sheet.startDate)}" />
+    </label>
+    <p class="helper">每週從這天起算，每月則用這個日期。已經記過的不會重複。</p>
+    ${flagRow("counts", sheet.countsInWeeklyBudget, "計入每週預算", "關閉時，這筆不從每週預算裡扣。")}
+    ${flagRow("active", sheet.active, "啟用", "暫停後就不再自動記帳。")}
+    <p class="form-error" role="alert">${esc(sheet.error)}</p>
+    <button type="button" class="btn" data-action="save-recurring">儲存</button>
+    ${sheet.mode === "edit" ? `<button type="button" class="btn-quiet" data-action="ask-delete-recur">刪除這個項目</button>` : ""}
+  `;
+}
+
+function flagRow(flag: string, pressed: boolean, title: string, help: string): string {
+  return `
+    <div class="toggle-row">
+      <div>
+        <p class="toggle-title">${title}</p>
+        <p class="toggle-help">${help}</p>
+      </div>
+      <button type="button" class="switch" data-action="sheet-flag" data-flag="${flag}" aria-pressed="${pressed}" aria-label="${title}"><span></span></button>
+    </div>
   `;
 }
 
@@ -481,6 +788,13 @@ function dialogLayer(): string {
     actions = `
       <button type="button" class="btn" data-action="close-dialog" data-autofocus>取消</button>
       <button type="button" class="btn-quiet" data-action="confirm-delete-cat">刪除</button>
+    `;
+  } else if (dialog.type === "delete-recur") {
+    title = "刪除固定支出";
+    text = `之後不會再自動記「${dialog.name}」。已經記上的紀錄會留著。`;
+    actions = `
+      <button type="button" class="btn" data-action="close-dialog" data-autofocus>取消</button>
+      <button type="button" class="btn-quiet" data-action="confirm-delete-recur">刪除</button>
     `;
   } else if (dialog.type === "import-choice") {
     title = "從備份還原";

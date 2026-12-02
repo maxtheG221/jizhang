@@ -2,10 +2,12 @@ import { buildBackup, buildCsv, mergeSnapshots, snapshotFromBackup, validateBack
 import { addCategory, applyDeleteCategory, categoriesOf, planDeleteCategory, renameCategory } from "./categories";
 import { persist } from "./db";
 import { formatInputFromCents, parseAmountToCents } from "./money";
+import { categoryIdByName, materializeRecurring, missingPresets, presetItem, setRecurringCounts } from "./recurring";
 import { render, resizeAmount } from "./render";
-import { state } from "./state";
-import type { Kind, Snapshot } from "./types";
-import { isRealDate, parisMonth, parisToday, shiftMonth } from "./time";
+import { assignSnapshot, snapshotFromState, state } from "./state";
+import type { RecurringSheet } from "./state";
+import type { Kind } from "./types";
+import { isRealDate, parisMonth, parisToday, parisWeekStart, shiftMonth, shiftWeek, weekStartMonday } from "./time";
 
 const nameError = {
   empty: "請輸入分類名稱。",
@@ -16,14 +18,13 @@ const nameError = {
 
 let writing = false;
 
-function data(): Snapshot {
-  return {
-    categories: state.categories,
-    transactions: state.transactions,
-    budgets: state.budgets,
-    defaultBudgetCents: state.defaultBudgetCents,
-    lastExportAt: state.lastExportAt,
-  };
+function data() {
+  return snapshotFromState();
+}
+
+function syncRecurring(): void {
+  const result = materializeRecurring(data(), parisToday(), Date.now());
+  assignSnapshot(result.snapshot);
 }
 
 async function commit(): Promise<void> {
@@ -86,6 +87,44 @@ function openBudget(): void {
   render();
 }
 
+function openWeeklyBudget(): void {
+  state.sheet = { type: "weekly-budget", amount: formatInputFromCents(state.weeklyBudgetCents), error: "" };
+  render();
+}
+
+function openRecurring(partial: Partial<RecurringSheet> = {}): void {
+  state.sheet = {
+    type: "recurring",
+    mode: partial.mode ?? "create",
+    id: partial.id,
+    name: partial.name ?? "",
+    amount: partial.amount ?? "",
+    categoryId: partial.categoryId || categoryIdByName(state.categories, "其他"),
+    frequency: partial.frequency ?? "monthly",
+    startDate: partial.startDate ?? parisToday(),
+    active: partial.active ?? true,
+    countsInWeeklyBudget: partial.countsInWeeklyBudget ?? false,
+    error: "",
+  };
+  render();
+}
+
+function openRecurringEdit(id: string): void {
+  const item = state.recurring.find((entry) => entry.id === id);
+  if (!item) return;
+  openRecurring({
+    mode: "edit",
+    id,
+    name: item.name,
+    amount: formatInputFromCents(item.amountCents),
+    categoryId: item.categoryId,
+    frequency: item.frequency,
+    startDate: item.startDate,
+    active: item.active,
+    countsInWeeklyBudget: item.countsInWeeklyBudget,
+  });
+}
+
 async function saveEntry(): Promise<void> {
   if (writing || state.sheet?.type !== "entry") return;
   const sheet = state.sheet;
@@ -131,8 +170,109 @@ async function saveEntry(): Promise<void> {
       transaction.updatedAt = now;
     }
     state.month = sheet.date.slice(0, 7);
+    state.week = weekStartMonday(sheet.date);
     state.view = "month";
     state.sheet = null;
+    render(0);
+    await commit();
+  } finally {
+    writing = false;
+  }
+}
+
+async function saveWeeklyBudget(): Promise<void> {
+  if (writing || state.sheet?.type !== "weekly-budget") return;
+  const cents = parseAmountToCents(state.sheet.amount);
+  if (cents == null) {
+    state.sheet.error = "請輸入金額，例如 100,00。";
+    render();
+    return;
+  }
+  writing = true;
+  try {
+    state.weeklyBudgetCents = cents;
+    state.sheet = null;
+    render();
+    await commit();
+  } finally {
+    writing = false;
+  }
+}
+
+async function saveRecurring(): Promise<void> {
+  if (writing || state.sheet?.type !== "recurring") return;
+  const sheet = state.sheet;
+  const name = sheet.name.trim();
+  if (!name) {
+    sheet.error = "請輸入名稱。";
+    render();
+    return;
+  }
+  if (name.length > 40) {
+    sheet.error = "名稱請在 40 個字以內。";
+    render();
+    return;
+  }
+  const cents = parseAmountToCents(sheet.amount);
+  if (cents == null) {
+    sheet.error = "請輸入金額，例如 8,99。";
+    render();
+    return;
+  }
+  if (!state.categories.some((category) => category.id === sheet.categoryId && category.kind === "expense")) {
+    sheet.error = "請選擇分類。";
+    render();
+    return;
+  }
+  if (!isRealDate(sheet.startDate)) {
+    sheet.error = "請選擇開始日期。";
+    render();
+    return;
+  }
+  writing = true;
+  try {
+    if (sheet.mode === "create") {
+      state.recurring.push({
+        id: crypto.randomUUID(),
+        name,
+        amountCents: cents,
+        categoryId: sheet.categoryId,
+        frequency: sheet.frequency,
+        startDate: sheet.startDate,
+        active: sheet.active,
+        countsInWeeklyBudget: sheet.countsInWeeklyBudget,
+      });
+    } else {
+      const item = state.recurring.find((entry) => entry.id === sheet.id);
+      if (!item) return;
+      item.name = name;
+      item.amountCents = cents;
+      item.categoryId = sheet.categoryId;
+      item.frequency = sheet.frequency;
+      item.startDate = sheet.startDate;
+      item.active = sheet.active;
+      assignSnapshot(setRecurringCounts(data(), item.id, sheet.countsInWeeklyBudget));
+    }
+    syncRecurring();
+    state.sheet = null;
+    render();
+    await commit();
+  } finally {
+    writing = false;
+  }
+}
+
+async function acceptFixed(): Promise<void> {
+  if (writing || state.suggestions.fixed === "added") return;
+  writing = true;
+  try {
+    const today = parisToday();
+    for (const preset of missingPresets(state.recurring)) {
+      state.recurring.push(presetItem(preset, state.categories, today));
+    }
+    state.suggestions = { fixed: "added" };
+    syncRecurring();
+    state.view = "recurring";
     render(0);
     await commit();
   } finally {
@@ -215,6 +355,10 @@ function readSheetField(target: EventTarget | null): void {
     state.sheet.note = target.value;
   } else if (field === "date" && state.sheet.type === "entry") {
     state.sheet.date = target.value;
+  } else if (field === "name" && state.sheet.type === "recurring") {
+    state.sheet.name = target.value;
+  } else if (field === "date" && state.sheet.type === "recurring") {
+    state.sheet.startDate = target.value;
   }
 }
 
@@ -225,12 +369,33 @@ export function bind(root: HTMLElement): void {
     const action = target.dataset.action ?? "";
     const view = target.dataset.view;
 
-    if (action === "nav" && (view === "month" || view === "categories" || view === "settings")) {
+    if (action === "nav" && (view === "month" || view === "categories" || view === "settings" || view === "recurring")) {
       state.view = view;
       state.notice = view === "settings" ? state.notice : "";
       state.catError = "";
       state.sheet = null;
       state.dialog = null;
+      render(0);
+      return;
+    }
+    if (action === "period" && (target.dataset.period === "week" || target.dataset.period === "month")) {
+      state.period = target.dataset.period;
+      state.view = "month";
+      render(0);
+      return;
+    }
+    if (action === "prev-week") {
+      state.week = shiftWeek(state.week, -1);
+      render(0);
+      return;
+    }
+    if (action === "next-week") {
+      state.week = shiftWeek(state.week, 1);
+      render(0);
+      return;
+    }
+    if (action === "this-week") {
+      state.week = parisWeekStart();
       render(0);
       return;
     }
@@ -252,6 +417,49 @@ export function bind(root: HTMLElement): void {
     if (action === "add") return openCreate();
     if (action === "edit-txn" && target.dataset.id) return openEdit(target.dataset.id);
     if (action === "edit-budget") return openBudget();
+    if (action === "edit-weekly-budget") return openWeeklyBudget();
+    if (action === "add-recurring") return openRecurring();
+    if (action === "edit-recur" && target.dataset.id) return openRecurringEdit(target.dataset.id);
+    if (action === "accept-fixed") {
+      void acceptFixed();
+      return;
+    }
+    if (action === "dismiss-fixed") {
+      state.suggestions = { fixed: "dismissed" };
+      render();
+      void commit();
+      return;
+    }
+    if (action === "toggle-recur" && target.dataset.id) {
+      const item = state.recurring.find((entry) => entry.id === target.dataset.id);
+      if (!item) return;
+      item.active = !item.active;
+      syncRecurring();
+      render();
+      void commit();
+      return;
+    }
+    if (action === "toggle-recur-count" && target.dataset.id) {
+      const item = state.recurring.find((entry) => entry.id === target.dataset.id);
+      if (!item) return;
+      assignSnapshot(setRecurringCounts(data(), item.id, !item.countsInWeeklyBudget));
+      render();
+      void commit();
+      return;
+    }
+    if (action === "recur-freq" && state.sheet?.type === "recurring") {
+      const frequency = target.dataset.freq;
+      if (frequency !== "weekly" && frequency !== "monthly") return;
+      state.sheet.frequency = frequency;
+      render();
+      return;
+    }
+    if (action === "sheet-flag" && state.sheet?.type === "recurring") {
+      if (target.dataset.flag === "counts") state.sheet.countsInWeeklyBudget = !state.sheet.countsInWeeklyBudget;
+      if (target.dataset.flag === "active") state.sheet.active = !state.sheet.active;
+      render();
+      return;
+    }
     if (action === "close-sheet") {
       state.sheet = null;
       render();
@@ -273,7 +481,7 @@ export function bind(root: HTMLElement): void {
       render();
       return;
     }
-    if (action === "pick-cat" && state.sheet?.type === "entry" && target.dataset.id) {
+    if (action === "pick-cat" && (state.sheet?.type === "entry" || state.sheet?.type === "recurring") && target.dataset.id) {
       state.sheet.categoryId = target.dataset.id;
       render();
       return;
@@ -284,6 +492,14 @@ export function bind(root: HTMLElement): void {
     }
     if (action === "save-budget") {
       void saveBudget();
+      return;
+    }
+    if (action === "save-weekly-budget") {
+      void saveWeeklyBudget();
+      return;
+    }
+    if (action === "save-recurring") {
+      void saveRecurring();
       return;
     }
     if (action === "ask-delete-txn" && state.sheet?.type === "entry" && state.sheet.id) {
@@ -318,6 +534,24 @@ export function bind(root: HTMLElement): void {
       render();
       return;
     }
+    if (action === "ask-delete-recur" && state.sheet?.type === "recurring") {
+      const sheet = state.sheet;
+      if (!sheet.id) return;
+      const item = state.recurring.find((entry) => entry.id === sheet.id);
+      if (!item) return;
+      state.dialog = { type: "delete-recur", id: item.id, name: item.name };
+      render();
+      return;
+    }
+    if (action === "confirm-delete-recur" && state.dialog?.type === "delete-recur") {
+      const id = state.dialog.id;
+      state.recurring = state.recurring.filter((item) => item.id !== id);
+      state.dialog = null;
+      state.sheet = null;
+      render();
+      void commit();
+      return;
+    }
     if (action === "confirm-delete-cat" && state.dialog?.type === "delete-cat") {
       const dialog = state.dialog;
       const plan = planDeleteCategory(state.categories, state.transactions, dialog.id);
@@ -349,11 +583,8 @@ export function bind(root: HTMLElement): void {
     }
     if (action === "import-merge" && state.dialog?.type === "import-choice") {
       const result = mergeSnapshots(data(), state.dialog.backup);
-      state.categories = result.snapshot.categories;
-      state.transactions = result.snapshot.transactions;
-      state.budgets = result.snapshot.budgets;
-      state.defaultBudgetCents = result.snapshot.defaultBudgetCents;
-      state.lastExportAt = result.snapshot.lastExportAt;
+      assignSnapshot(result.snapshot);
+      syncRecurring();
       state.dialog = null;
       state.notice = result.added > 0 ? `已合併 ${result.added} 筆紀錄。` : "沒有新的紀錄需要合併。";
       render();
@@ -361,12 +592,8 @@ export function bind(root: HTMLElement): void {
       return;
     }
     if (action === "import-replace" && state.dialog?.type === "import-choice") {
-      const next = snapshotFromBackup(state.dialog.backup);
-      state.categories = next.categories;
-      state.transactions = next.transactions;
-      state.budgets = next.budgets;
-      state.defaultBudgetCents = next.defaultBudgetCents;
-      state.lastExportAt = next.lastExportAt;
+      assignSnapshot(snapshotFromBackup(state.dialog.backup));
+      syncRecurring();
       state.dialog = null;
       state.notice = "已用備份取代這台裝置上的資料。";
       render();
@@ -460,6 +687,8 @@ export function bind(root: HTMLElement): void {
     if (!state.sheet || state.dialog || !(target instanceof HTMLInputElement)) return;
     event.preventDefault();
     if (state.sheet.type === "entry") void saveEntry();
-    else void saveBudget();
+    else if (state.sheet.type === "budget") void saveBudget();
+    else if (state.sheet.type === "weekly-budget") void saveWeeklyBudget();
+    else void saveRecurring();
   });
 }

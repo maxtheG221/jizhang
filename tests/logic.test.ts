@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { buildBackup, buildCsv, isBackupStale, mergeSnapshots, shouldWarnBackup, snapshotFromBackup, validateBackup } from "../src/backup";
 import { addCategory, applyDeleteCategory, defaultCategories, planDeleteCategory } from "../src/categories";
+import { migrateSnapshot } from "../src/db";
 import { formatEUR, parseAmountToCents, sharePercents } from "../src/money";
-import { parisToday, shiftMonth } from "../src/time";
-import type { Snapshot, Transaction } from "../src/types";
+import { dueDates, FIXED_PRESETS, materializeRecurring, missingPresets, monthlyFixedCents, presetItem } from "../src/recurring";
+import { parisToday, parisWeekStart, shiftMonth, weekStartMonday } from "../src/time";
+import type { RecurringItem, Snapshot, Transaction } from "../src/types";
+import { daysLeftInWeek, discretionarySpent } from "../src/week";
 
 function txn(partial: Partial<Transaction> & Pick<Transaction, "id" | "categoryId" | "kind" | "amountCents" | "date">): Transaction {
   return {
@@ -24,6 +27,21 @@ function baseSnapshot(): Snapshot {
     budgets: { "2026-11": 90000 },
     defaultBudgetCents: 90000,
     lastExportAt: 1,
+    weeklyBudgetCents: 10_000,
+    recurring: [],
+    recurringPosted: [],
+    suggestions: { fixed: "pending" },
+  };
+}
+
+function recurringItem(partial: Partial<RecurringItem> & Pick<RecurringItem, "id" | "startDate" | "frequency">): RecurringItem {
+  return {
+    name: "健身房",
+    amountCents: 899,
+    categoryId: "exp-5",
+    active: true,
+    countsInWeeklyBudget: false,
+    ...partial,
   };
 }
 
@@ -67,6 +85,83 @@ describe("Europe/Paris dates", () => {
     expect(shiftMonth("2026-01", -1)).toBe("2025-12");
     expect(shiftMonth("2026-12", 1)).toBe("2027-01");
   });
+
+  it("keeps Sunday 23:30 Paris in the same Monday week, including DST", () => {
+    expect(weekStartMonday("2026-01-01")).toBe("2025-12-29");
+    expect(weekStartMonday("2026-11-15")).toBe("2026-11-09");
+    expect(daysLeftInWeek("2026-11-09", "2026-11-09")).toBe(7);
+    expect(daysLeftInWeek("2026-11-15", "2026-11-09")).toBe(1);
+    expect(daysLeftInWeek("2026-11-16", "2026-11-09")).toBe(0);
+
+    expect(parisWeekStart(new Date("2026-01-11T22:30:00Z"))).toBe("2026-01-05");
+    expect(parisWeekStart(new Date("2026-01-11T23:30:00Z"))).toBe("2026-01-12");
+    expect(parisWeekStart(new Date("2026-07-12T21:30:00Z"))).toBe("2026-07-06");
+    expect(parisWeekStart(new Date("2026-07-12T22:30:00Z"))).toBe("2026-07-13");
+    expect(parisWeekStart(new Date("2026-03-29T21:30:00Z"))).toBe("2026-03-23");
+    expect(parisWeekStart(new Date("2026-03-29T22:30:00Z"))).toBe("2026-03-30");
+    expect(parisWeekStart(new Date("2026-10-25T22:30:00Z"))).toBe("2026-10-19");
+    expect(parisWeekStart(new Date("2026-10-25T23:30:00Z"))).toBe("2026-10-26");
+  });
+});
+
+describe("recurring fixed costs", () => {
+  it("presets the five fixed costs outside the weekly budget", () => {
+    const today = "2026-12-02";
+    const items = FIXED_PRESETS.map((preset) => presetItem(preset, defaultCategories(), today));
+    expect(items.map((item) => [item.name, item.amountCents, item.frequency, item.countsInWeeklyBudget])).toEqual([
+      ["健身房", 899, "weekly", false],
+      ["Revolut", 6000, "monthly", false],
+      ["Grok", 3500, "monthly", false],
+      ["電話費", 1999, "monthly", false],
+      ["YouTube", 1299, "monthly", false],
+    ]);
+    expect(items[0]?.startDate).toBe("2026-11-30");
+    expect(items[0]?.categoryId).toBe("exp-5");
+    expect(monthlyFixedCents(items)).toBe(16_694);
+    expect(missingPresets(items)).toEqual([]);
+  });
+
+  it("backfills missed dates once and does not recreate deleted ones", () => {
+    const snapshot = baseSnapshot();
+    snapshot.recurring = [recurringItem({ id: "gym", frequency: "weekly", startDate: "2026-11-02" })];
+    const first = materializeRecurring(snapshot, "2026-11-16", 10);
+    expect(first.added).toBe(3);
+    expect(first.snapshot.transactions.map((item) => item.date)).toEqual(["2026-11-09", "2026-11-01", "2026-11-02", "2026-11-09", "2026-11-16"]);
+    expect(first.snapshot.transactions.filter((item) => item.recurringId === "gym").every((item) => item.countsInWeeklyBudget === false)).toBe(true);
+
+    const second = materializeRecurring(first.snapshot, "2026-11-16", 11);
+    expect(second.added).toBe(0);
+    expect(second.changed).toBe(false);
+
+    const removed = structuredClone(first.snapshot);
+    removed.transactions = removed.transactions.filter((item) => item.date !== "2026-11-02" || item.recurringId !== "gym");
+    const third = materializeRecurring(removed, "2026-11-16", 12);
+    expect(third.added).toBe(0);
+
+    const inactive = baseSnapshot();
+    inactive.recurring = [recurringItem({ id: "gym", frequency: "weekly", startDate: "2026-11-02", active: false })];
+    const skipped = materializeRecurring(inactive, "2026-11-16", 13);
+    expect(skipped.added).toBe(0);
+    expect(skipped.snapshot.recurringPosted).toEqual(["gym|2026-11-02", "gym|2026-11-09"]);
+    skipped.snapshot.recurring[0]!.active = true;
+    const resumed = materializeRecurring(skipped.snapshot, "2026-11-16", 14);
+    expect(resumed.added).toBe(1);
+    expect(resumed.snapshot.transactions.filter((item) => item.recurringId === "gym").map((item) => item.date)).toEqual(["2026-11-16"]);
+  });
+
+  it("clamps monthly dates and keeps a weekly series across the new year", () => {
+    expect(dueDates({ frequency: "monthly", startDate: "2026-01-31" }, "2026-04-30")).toEqual(["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"]);
+    expect(dueDates({ frequency: "monthly", startDate: "2024-01-31" }, "2024-03-31")).toEqual(["2024-01-31", "2024-02-29", "2024-03-31"]);
+    expect(dueDates({ frequency: "weekly", startDate: "2025-12-29" }, "2026-01-12")).toEqual(["2025-12-29", "2026-01-05", "2026-01-12"]);
+  });
+
+  it("leaves excluded recurring expenses out of the weekly discretionary total", () => {
+    const transactions = [
+      txn({ id: "a", kind: "expense", categoryId: "exp-0", amountCents: 1500, date: "2026-12-02" }),
+      txn({ id: "b", kind: "expense", categoryId: "exp-5", amountCents: 899, date: "2026-11-30", countsInWeeklyBudget: false }),
+    ];
+    expect(discretionarySpent(transactions, "2026-11-30")).toBe(1500);
+  });
 });
 
 describe("backup", () => {
@@ -81,6 +176,65 @@ describe("backup", () => {
 
   it("rejects a foreign file", () => {
     expect(validateBackup({ hello: "world" }).ok).toBe(false);
+    expect(validateBackup({ app: "記帳", version: 3 }).ok).toBe(false);
+  });
+
+  it("imports a version 1 backup and round-trips the weekly fields", () => {
+    const legacy = {
+      app: "記帳",
+      version: 1,
+      exportedAt: "2026-11-09T12:00:00.000Z",
+      categories: defaultCategories(),
+      transactions: baseSnapshot().transactions,
+      budgets: { "2026-11": 90000 },
+      defaultBudgetCents: 90000,
+      lastExportAt: 1,
+    };
+    const old = validateBackup(legacy);
+    expect(old.ok).toBe(true);
+    if (!old.ok) return;
+    const restored = snapshotFromBackup(old.backup);
+    expect(restored.transactions).toEqual(baseSnapshot().transactions);
+    expect(restored.weeklyBudgetCents).toBe(10_000);
+    expect(restored.recurring).toEqual([]);
+    expect(restored.suggestions.fixed).toBe("pending");
+
+    const current = baseSnapshot();
+    current.weeklyBudgetCents = 8_000;
+    current.suggestions = { fixed: "added" };
+    current.recurring = [recurringItem({ id: "preset-gym", frequency: "weekly", startDate: "2026-11-30" })];
+    current.recurringPosted = ["preset-gym|2026-11-30"];
+    current.transactions.push(txn({ id: "rec-preset-gym-2026-11-30", kind: "expense", categoryId: "exp-5", amountCents: 899, date: "2026-11-30", recurringId: "preset-gym", countsInWeeklyBudget: false }));
+    const file = JSON.parse(JSON.stringify(buildBackup(current, 1_700_000_000_000))) as unknown;
+    const parsed = validateBackup(file);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.backup.version).toBe(2);
+    const roundTrip = snapshotFromBackup(parsed.backup);
+    expect(roundTrip.weeklyBudgetCents).toBe(8_000);
+    expect(roundTrip.recurring).toEqual(current.recurring);
+    expect(roundTrip.recurringPosted).toEqual(["preset-gym|2026-11-30"]);
+    expect(roundTrip.transactions.find((item) => item.id === "rec-preset-gym-2026-11-30")?.countsInWeeklyBudget).toBe(false);
+
+    const merged = mergeSnapshots(current, old.backup);
+    expect(merged.snapshot.weeklyBudgetCents).toBe(8_000);
+    expect(merged.snapshot.recurring.map((item) => item.id)).toEqual(["preset-gym"]);
+    expect(merged.snapshot.suggestions.fixed).toBe("added");
+  });
+
+  it("migrates a stored ledger that predates the weekly budget", () => {
+    const migrated = migrateSnapshot({
+      categories: defaultCategories(),
+      transactions: baseSnapshot().transactions,
+      budgets: { "2026-11": 90000 },
+      defaultBudgetCents: 90000,
+      lastExportAt: 1,
+    });
+    expect(migrated?.transactions).toEqual(baseSnapshot().transactions);
+    expect(migrated?.budgets).toEqual({ "2026-11": 90000 });
+    expect(migrated?.weeklyBudgetCents).toBe(10_000);
+    expect(migrated?.recurring).toEqual([]);
+    expect(migrated?.suggestions.fixed).toBe("pending");
   });
 
   it("merges without duplicating and replace drops local-only rows", () => {

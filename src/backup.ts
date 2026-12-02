@@ -1,5 +1,7 @@
-import type { Backup, Category, Kind, Snapshot, Transaction } from "./types";
+import { sanitizeOffer, sanitizePosted, sanitizeRecurringItem, sanitizeWeeklyBudget } from "./recurring";
 import { isRealDate } from "./time";
+import type { Backup, Category, Kind, OfferState, RecurringItem, Snapshot, Transaction } from "./types";
+import { DEFAULT_WEEKLY_BUDGET_CENTS } from "./week";
 
 export type ValidateResult = { ok: true; backup: Backup } | { ok: false; message: string };
 
@@ -40,7 +42,7 @@ function cleanTransaction(value: unknown): Transaction | null {
   if (typeof value.date !== "string" || !isRealDate(value.date)) return null;
   if (typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) return null;
   if (typeof value.updatedAt !== "number" || !Number.isFinite(value.updatedAt)) return null;
-  return {
+  const transaction: Transaction = {
     id: value.id,
     kind,
     amountCents: value.amountCents,
@@ -50,11 +52,14 @@ function cleanTransaction(value: unknown): Transaction | null {
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
   };
+  if (typeof value.recurringId === "string" && value.recurringId && value.recurringId.length <= 80) transaction.recurringId = value.recurringId;
+  if (typeof value.countsInWeeklyBudget === "boolean") transaction.countsInWeeklyBudget = value.countsInWeeklyBudget;
+  return transaction;
 }
 
 export function validateBackup(input: unknown): ValidateResult {
   if (!isRecord(input)) return { ok: false, message: "這份檔案不是記帳的備份。" };
-  if (input.app !== "記帳" || input.version !== 1) return { ok: false, message: "這份檔案不是記帳的備份。" };
+  if (input.app !== "記帳" || (input.version !== 1 && input.version !== 2)) return { ok: false, message: "這份檔案不是記帳的備份。" };
   if (typeof input.exportedAt !== "string") return { ok: false, message: "備份內容不完整。" };
   if (!Array.isArray(input.categories) || !Array.isArray(input.transactions)) {
     return { ok: false, message: "備份內容不完整。" };
@@ -114,17 +119,52 @@ export function validateBackup(input: unknown): ValidateResult {
     lastExportAt = input.lastExportAt;
   }
 
+  let weeklyBudgetCents = DEFAULT_WEEKLY_BUDGET_CENTS;
+  if (input.weeklyBudgetCents !== undefined && input.weeklyBudgetCents !== null) {
+    const weekly = sanitizeWeeklyBudget(input.weeklyBudgetCents);
+    if (weekly == null) return { ok: false, message: "備份裡的每週預算不正確。" };
+    weeklyBudgetCents = weekly;
+  }
+
+  const recurring: RecurringItem[] = [];
+  if (input.recurring !== undefined) {
+    if (!Array.isArray(input.recurring)) return { ok: false, message: "備份裡的固定支出無法讀取。" };
+    const recurringIds = new Set<string>();
+    for (const item of input.recurring) {
+      const recurringItem = sanitizeRecurringItem(item);
+      if (!recurringItem) return { ok: false, message: "備份裡有一筆固定支出無法讀取。" };
+      if (recurringIds.has(recurringItem.id)) return { ok: false, message: "備份裡有重複的固定支出。" };
+      const category = categories.find((entry) => entry.id === recurringItem.categoryId);
+      if (!category || category.kind !== "expense") return { ok: false, message: "有固定支出指向不存在的分類。" };
+      recurringIds.add(recurringItem.id);
+      recurring.push(recurringItem);
+    }
+  }
+
+  const recurringPosted = sanitizePosted(input.recurringPosted);
+  if (recurringPosted == null) return { ok: false, message: "備份裡的固定支出無法讀取。" };
+
+  let fixed: OfferState = "pending";
+  if (input.suggestions !== undefined) {
+    if (!isRecord(input.suggestions)) return { ok: false, message: "備份內容不完整。" };
+    fixed = sanitizeOffer(input.suggestions.fixed);
+  }
+
   return {
     ok: true,
     backup: {
       app: "記帳",
-      version: 1,
+      version: input.version,
       exportedAt: input.exportedAt,
       categories,
       transactions,
       budgets,
       defaultBudgetCents,
       lastExportAt,
+      weeklyBudgetCents,
+      recurring,
+      recurringPosted,
+      suggestions: { fixed },
     },
   };
 }
@@ -143,13 +183,17 @@ export function shouldWarnBackup(transactionCount: number, lastBackupAt: number 
 export function buildBackup(snapshot: Snapshot, exportedAtMs: number): Backup {
   return {
     app: "記帳",
-    version: 1,
+    version: 2,
     exportedAt: new Date(exportedAtMs).toISOString(),
     categories: snapshot.categories,
     transactions: snapshot.transactions,
     budgets: snapshot.budgets,
     defaultBudgetCents: snapshot.defaultBudgetCents,
     lastExportAt: exportedAtMs,
+    weeklyBudgetCents: snapshot.weeklyBudgetCents,
+    recurring: snapshot.recurring,
+    recurringPosted: snapshot.recurringPosted,
+    suggestions: snapshot.suggestions,
   };
 }
 
@@ -160,6 +204,10 @@ export function snapshotFromBackup(backup: Backup): Snapshot {
     budgets: backup.budgets,
     defaultBudgetCents: backup.defaultBudgetCents,
     lastExportAt: backup.lastExportAt,
+    weeklyBudgetCents: backup.weeklyBudgetCents,
+    recurring: backup.recurring,
+    recurringPosted: backup.recurringPosted,
+    suggestions: backup.suggestions,
   };
 }
 
@@ -190,6 +238,22 @@ export function mergeSnapshots(local: Snapshot, incoming: Backup): { snapshot: S
   }
   const budgets = { ...incoming.budgets, ...local.budgets };
   const lastExportAt = Math.max(local.lastExportAt ?? 0, incoming.lastExportAt ?? 0) || null;
+  const recurring = [...local.recurring];
+  const recurringIds = new Set(recurring.map((item) => item.id));
+  for (const item of incoming.recurring) {
+    if (recurringIds.has(item.id)) continue;
+    let categoryId = item.categoryId;
+    const category = categories.find((entry) => entry.id === categoryId && entry.kind === "expense");
+    if (!category) {
+      const fallback = categories.find((entry) => entry.locked && entry.kind === "expense");
+      if (!fallback) continue;
+      categoryId = fallback.id;
+    }
+    recurring.push({ ...item, categoryId });
+    recurringIds.add(item.id);
+  }
+  const recurringPosted = [...new Set([...local.recurringPosted, ...incoming.recurringPosted])].sort();
+  const fixed = local.suggestions.fixed !== "pending" ? local.suggestions.fixed : incoming.suggestions.fixed;
   return {
     snapshot: {
       categories,
@@ -197,6 +261,10 @@ export function mergeSnapshots(local: Snapshot, incoming: Backup): { snapshot: S
       budgets,
       defaultBudgetCents: local.defaultBudgetCents ?? incoming.defaultBudgetCents,
       lastExportAt,
+      weeklyBudgetCents: local.weeklyBudgetCents,
+      recurring,
+      recurringPosted,
+      suggestions: { fixed },
     },
     added,
   };

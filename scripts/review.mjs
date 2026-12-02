@@ -66,7 +66,7 @@ function pngSize(buffer) {
 async function seed(page) {
   await page.evaluate(async (value) => {
     await new Promise((resolve, reject) => {
-      const request = indexedDB.open("jizhang", 1);
+      const request = indexedDB.open("jizhang", 2);
       request.onupgradeneeded = () => {
         if (!request.result.objectStoreNames.contains("kv")) request.result.createObjectStore("kv", { keyPath: "key" });
       };
@@ -121,8 +121,8 @@ if (!fontOk) failures.push("Cormorant Garamond did not load");
 await empty.page.waitForTimeout(150);
 await shot(empty.page, "empty");
 const emptyText = await empty.page.locator("body").innerText();
-if (!emptyText.includes("這個月還沒有紀錄")) failures.push("empty state copy missing");
-if (!emptyText.includes("十一月")) failures.push("Paris month label missing");
+if (!emptyText.includes("這一週還沒有紀錄")) failures.push("empty state copy missing");
+if (!emptyText.includes("本週")) failures.push("Paris week label missing");
 
 await seed(empty.page);
 await empty.page.reload();
@@ -131,7 +131,7 @@ await empty.page.waitForTimeout(200);
 await shot(empty.page, "month");
 const monthText = await empty.page.locator("body").innerText();
 if (!monthText.includes("今天")) failures.push("today tag missing for Paris date");
-if (!monthText.includes("總支出")) failures.push("summary missing");
+if (!monthText.includes("本週剩餘") && !monthText.includes("本週超出")) failures.push("weekly summary missing");
 
 await empty.page.getByRole("button", { name: "記一筆" }).click();
 await empty.page.locator("[data-field=amount]").fill("14,50");
@@ -141,6 +141,7 @@ await empty.page.waitForTimeout(520);
 await shot(empty.page, "add");
 await empty.page.getByRole("button", { name: "關閉" }).click();
 
+await empty.page.getByRole("button", { name: "月", exact: true }).click();
 await empty.page.getByRole("button", { name: /同學晚餐/ }).click();
 await empty.page.waitForTimeout(520);
 await shot(empty.page, "edit");
@@ -163,7 +164,7 @@ if (!settingsText.includes("2026年11月8日")) failures.push(`last export stamp
 
 const [download] = await Promise.all([
   empty.page.waitForEvent("download"),
-  empty.page.getByRole("button", { name: "匯出 JSON" }).click(),
+  empty.page.getByRole("button", { name: "備份到 iCloud／檔案" }).click(),
 ]);
 const exportedPath = path.join(out, "backup.json");
 await download.saveAs(exportedPath);
@@ -179,7 +180,7 @@ await empty.page.getByRole("button", { name: "儲存" }).click();
 await empty.page.getByRole("button", { name: "設定" }).click();
 await empty.page.locator("#import-file").setInputFiles(exportedPath);
 await empty.page.getByRole("button", { name: "取代" }).click();
-await empty.page.getByRole("button", { name: "本月" }).click();
+await empty.page.getByRole("button", { name: "月", exact: true }).click();
 if (await empty.page.getByText("臨時").count()) failures.push("replace import kept a local-only entry");
 if (!(await empty.page.getByText("同學晚餐").count())) failures.push("replace import dropped original entries");
 
@@ -190,7 +191,7 @@ await empty.page.getByRole("button", { name: "儲存" }).click();
 await empty.page.getByRole("button", { name: "設定" }).click();
 await empty.page.locator("#import-file").setInputFiles(exportedPath);
 await empty.page.getByRole("button", { name: "合併" }).click();
-await empty.page.getByRole("button", { name: "本月" }).click();
+await empty.page.getByRole("button", { name: "月", exact: true }).click();
 if (!(await empty.page.getByText("只在本機").count())) failures.push("merge dropped the local entry");
 if (!(await empty.page.getByText("同學晚餐").count())) failures.push("merge dropped backup entries");
 
@@ -204,7 +205,7 @@ await offline.context.setOffline(true);
 await offline.page.reload();
 await offline.page.waitForSelector("[data-ready]", { timeout: 8000 });
 const offlineText = await offline.page.locator("body").innerText();
-if (!offlineText.includes("這個月還沒有紀錄")) failures.push(`offline reload failed: ${offlineText.slice(0, 180)}`);
+if (!offlineText.includes("這一週還沒有紀錄")) failures.push(`offline reload failed: ${offlineText.slice(0, 180)}`);
 await offline.context.close();
 
 const manifestRes = await fetch(new URL("manifest.webmanifest", base));

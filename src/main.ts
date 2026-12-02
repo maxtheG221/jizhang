@@ -1,20 +1,22 @@
 import { bind } from "./actions";
-import { loadSnapshot } from "./db";
+import { loadSnapshot, persist } from "./db";
 import { registerSW } from "./pwa";
+import { materializeRecurring } from "./recurring";
 import { render } from "./render";
-import { state } from "./state";
-import { parisMonth } from "./time";
+import { assignSnapshot, state } from "./state";
+import { parisMonth, parisToday, parisWeekStart } from "./time";
 import "./styles.css";
 
 async function boot(): Promise<void> {
   try {
     const snapshot = await loadSnapshot();
-    state.categories = snapshot.categories;
-    state.transactions = snapshot.transactions;
-    state.budgets = snapshot.budgets;
-    state.defaultBudgetCents = snapshot.defaultBudgetCents;
-    state.lastExportAt = snapshot.lastExportAt;
+    const today = parisToday();
+    const materialized = materializeRecurring(snapshot, today, Date.now());
+    if (materialized.changed) await persist(materialized.snapshot);
+    assignSnapshot(materialized.snapshot);
     state.month = parisMonth();
+    state.week = parisWeekStart();
+    state.period = "week";
     state.ready = true;
   } catch {
     state.ready = true;

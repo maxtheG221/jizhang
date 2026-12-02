@@ -1,8 +1,10 @@
 import { defaultCategories } from "./categories";
-import type { Snapshot } from "./types";
+import { sanitizeOffer, sanitizePosted, sanitizeRecurringItem, sanitizeWeeklyBudget } from "./recurring";
+import type { Category, RecurringItem, Snapshot, Transaction } from "./types";
+import { DEFAULT_WEEKLY_BUDGET_CENTS } from "./week";
 
 const DB_NAME = "jizhang";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const SNAPSHOT_KEY = "snapshot";
 const LOCAL_KEY = "jizhang.v1";
 
@@ -13,38 +15,75 @@ export function emptySnapshot(): Snapshot {
     budgets: {},
     defaultBudgetCents: null,
     lastExportAt: null,
+    weeklyBudgetCents: DEFAULT_WEEKLY_BUDGET_CENTS,
+    recurring: [],
+    recurringPosted: [],
+    suggestions: { fixed: "pending" },
   };
 }
 
-function sanitize(raw: unknown): Snapshot | null {
-  if (!raw || typeof raw !== "object") return null;
-  const value = raw as Partial<Snapshot>;
-  if (!Array.isArray(value.categories) || !Array.isArray(value.transactions)) return null;
-  const budgets = value.budgets && typeof value.budgets === "object" ? value.budgets : {};
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function migrateSnapshot(raw: unknown): Snapshot | null {
+  if (!isRecord(raw)) return null;
+  if (!Array.isArray(raw.categories) || !Array.isArray(raw.transactions)) return null;
+  const budgets = isRecord(raw.budgets) ? (raw.budgets as Record<string, number>) : {};
+  const recurring = Array.isArray(raw.recurring)
+    ? raw.recurring.map((item) => sanitizeRecurringItem(item)).filter((item): item is RecurringItem => item !== null)
+    : [];
+  const suggestions = isRecord(raw.suggestions) ? raw.suggestions : {};
   return {
-    categories: value.categories,
-    transactions: value.transactions,
+    categories: raw.categories as Category[],
+    transactions: raw.transactions as Transaction[],
     budgets,
-    defaultBudgetCents: typeof value.defaultBudgetCents === "number" ? value.defaultBudgetCents : null,
-    lastExportAt: typeof value.lastExportAt === "number" ? value.lastExportAt : null,
+    defaultBudgetCents: typeof raw.defaultBudgetCents === "number" ? raw.defaultBudgetCents : null,
+    lastExportAt: typeof raw.lastExportAt === "number" ? raw.lastExportAt : null,
+    weeklyBudgetCents: sanitizeWeeklyBudget(raw.weeklyBudgetCents) ?? DEFAULT_WEEKLY_BUDGET_CENTS,
+    recurring,
+    recurringPosted: sanitizePosted(raw.recurringPosted) ?? [],
+    suggestions: { fixed: sanitizeOffer(suggestions.fixed) },
   };
 }
+
+function isLegacy(raw: unknown): boolean {
+  if (!isRecord(raw)) return true;
+  return typeof raw.weeklyBudgetCents !== "number" || !Array.isArray(raw.recurring) || !Array.isArray(raw.recurringPosted) || !isRecord(raw.suggestions);
+}
+
+type Loaded = { snapshot: Snapshot | null; rewrite: boolean };
 
 type Store = {
-  read: () => Promise<Snapshot | null>;
+  read: () => Promise<Loaded>;
   write: (snapshot: Snapshot) => Promise<void>;
 };
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = (event) => {
       const db = request.result;
       if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv", { keyPath: "key" });
+      const tx = request.transaction;
+      if (!tx || event.oldVersion < 1) return;
+      const store = tx.objectStore("kv");
+      const getReq = store.get(SNAPSHOT_KEY);
+      getReq.onsuccess = () => {
+        const row = getReq.result as { value?: unknown } | undefined;
+        if (!row || !isLegacy(row.value)) return;
+        const migrated = migrateSnapshot(row.value);
+        if (migrated) store.put({ key: SNAPSHOT_KEY, value: migrated });
+      };
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
+}
+
+function fromStored(raw: unknown): Loaded {
+  if (raw == null) return { snapshot: null, rewrite: false };
+  return { snapshot: migrateSnapshot(raw), rewrite: isLegacy(raw) };
 }
 
 function idbStore(db: IDBDatabase): Store {
@@ -55,7 +94,7 @@ function idbStore(db: IDBDatabase): Store {
         const request = tx.objectStore("kv").get(SNAPSHOT_KEY);
         request.onsuccess = () => {
           const row = request.result as { value?: unknown } | undefined;
-          resolve(sanitize(row?.value) );
+          resolve(fromStored(row?.value));
         };
         request.onerror = () => reject(request.error);
       }),
@@ -75,10 +114,10 @@ function localStore(): Store {
     read: async () => {
       try {
         const raw = localStorage.getItem(LOCAL_KEY);
-        if (!raw) return null;
-        return sanitize(JSON.parse(raw) as unknown);
+        if (!raw) return { snapshot: null, rewrite: false };
+        return fromStored(JSON.parse(raw) as unknown);
       } catch {
-        return null;
+        return { snapshot: null, rewrite: false };
       }
     },
     write: async (snapshot) => {
@@ -106,12 +145,15 @@ async function getStore(): Promise<Store> {
 
 export async function loadSnapshot(): Promise<Snapshot> {
   const active = await getStore();
-  const loaded = (await active.read()) ?? emptySnapshot();
-  if (loaded.categories.length === 0) {
-    loaded.categories = defaultCategories();
-    await active.write(loaded);
+  const loaded = await active.read();
+  const snapshot = loaded.snapshot ?? emptySnapshot();
+  let rewrite = loaded.rewrite || loaded.snapshot == null;
+  if (snapshot.categories.length === 0) {
+    snapshot.categories = defaultCategories();
+    rewrite = true;
   }
-  return loaded;
+  if (rewrite) await active.write(snapshot);
+  return snapshot;
 }
 
 export function persist(snapshot: Snapshot): Promise<void> {

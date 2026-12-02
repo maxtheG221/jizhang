@@ -13,6 +13,40 @@ export function parisMonth(now = new Date()): string {
   return parisToday(now).slice(0, 7);
 }
 
+export function weekStartMonday(iso: string): string {
+  const [year, month, day] = iso.split("-").map(Number);
+  if (!year || !month || !day) return iso;
+  const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  const delta = weekday === 0 ? -6 : 1 - weekday;
+  return shiftISO(iso, delta);
+}
+
+export function parisWeekStart(now = new Date()): string {
+  return weekStartMonday(parisToday(now));
+}
+
+export function shiftWeek(mondayIso: string, delta: number): string {
+  return shiftISO(weekStartMonday(mondayIso), delta * 7);
+}
+
+export type WeekPhase = "past" | "current" | "future";
+
+export function weekPhase(start: string, today: string): WeekPhase {
+  const end = shiftISO(start, 6);
+  if (today < start) return "future";
+  if (today > end) return "past";
+  return "current";
+}
+
+export function weekHeading(start: string, today: string): { title: string; detail: string; phase: WeekPhase } {
+  const end = shiftISO(start, 6);
+  const phase = weekPhase(start, today);
+  const startLabel = dayLabel(start, today).date;
+  const endLabel = dayLabel(end, today).date;
+  if (phase === "current") return { title: "本週", detail: `${startLabel} – ${endLabel}`, phase };
+  return { title: startLabel, detail: `至 ${endLabel}`, phase };
+}
+
 export function shiftMonth(ym: string, delta: number): string {
   const [year, month] = ym.split("-").map(Number);
   if (!year || !month) return ym;
