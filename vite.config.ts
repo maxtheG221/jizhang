@@ -28,7 +28,7 @@ function serviceWorker(): Plugin {
         hash.update(await readFile(path.join(dist, file.slice(2))));
       }
       const version = hash.digest("hex").slice(0, 12);
-      const source = `const CACHE = "jizhang-v2-${version}";
+      const source = `const CACHE = "jizhang-v3-${version}";
 const ASSETS = ${JSON.stringify(files)};
 
 self.addEventListener("install", (event) => {

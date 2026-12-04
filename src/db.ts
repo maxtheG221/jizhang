@@ -1,10 +1,11 @@
-import { defaultCategories } from "./categories";
+import { defaultCategories, ensureIncomeCategories } from "./categories";
 import { sanitizeOffer, sanitizePosted, sanitizeRecurringItem, sanitizeWeeklyBudget } from "./recurring";
-import type { Category, RecurringItem, Snapshot, Transaction } from "./types";
+import type { Category, OpeningBalance, RecurringItem, Snapshot, Transaction } from "./types";
 import { DEFAULT_WEEKLY_BUDGET_CENTS } from "./week";
+import { isRealDate } from "./time";
 
 const DB_NAME = "jizhang";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const SNAPSHOT_KEY = "snapshot";
 const LOCAL_KEY = "jizhang.v1";
 
@@ -18,8 +19,16 @@ export function emptySnapshot(): Snapshot {
     weeklyBudgetCents: DEFAULT_WEEKLY_BUDGET_CENTS,
     recurring: [],
     recurringPosted: [],
-    suggestions: { fixed: "pending" },
+    openingBalance: null,
+    suggestions: { fixed: "pending", income: "pending" },
   };
+}
+
+function readOpening(value: unknown): OpeningBalance | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.amountCents !== "number" || !Number.isInteger(value.amountCents) || value.amountCents < 0 || value.amountCents > 100_000_000_00) return null;
+  if (typeof value.date !== "string" || !isRealDate(value.date)) return null;
+  return { amountCents: value.amountCents, date: value.date };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -43,13 +52,22 @@ export function migrateSnapshot(raw: unknown): Snapshot | null {
     weeklyBudgetCents: sanitizeWeeklyBudget(raw.weeklyBudgetCents) ?? DEFAULT_WEEKLY_BUDGET_CENTS,
     recurring,
     recurringPosted: sanitizePosted(raw.recurringPosted) ?? [],
-    suggestions: { fixed: sanitizeOffer(suggestions.fixed) },
+    openingBalance: readOpening(raw.openingBalance),
+    suggestions: { fixed: sanitizeOffer(suggestions.fixed), income: sanitizeOffer(suggestions.income) },
   };
 }
 
 function isLegacy(raw: unknown): boolean {
   if (!isRecord(raw)) return true;
-  return typeof raw.weeklyBudgetCents !== "number" || !Array.isArray(raw.recurring) || !Array.isArray(raw.recurringPosted) || !isRecord(raw.suggestions);
+  const suggestions = isRecord(raw.suggestions) ? raw.suggestions : null;
+  return (
+    typeof raw.weeklyBudgetCents !== "number" ||
+    !Array.isArray(raw.recurring) ||
+    !Array.isArray(raw.recurringPosted) ||
+    !suggestions ||
+    !("income" in suggestions) ||
+    !("openingBalance" in raw)
+  );
 }
 
 type Loaded = { snapshot: Snapshot | null; rewrite: boolean };
@@ -151,6 +169,12 @@ export async function loadSnapshot(): Promise<Snapshot> {
   if (snapshot.categories.length === 0) {
     snapshot.categories = defaultCategories();
     rewrite = true;
+  } else {
+    const ensured = ensureIncomeCategories(snapshot.categories);
+    if (ensured.changed) {
+      snapshot.categories = ensured.categories;
+      rewrite = true;
+    }
   }
   if (rewrite) await active.write(snapshot);
   return snapshot;

@@ -1,7 +1,12 @@
 import type { Category, Kind, Transaction } from "./types";
 
 const EXPENSE_NAMES = ["餐飲", "超市", "交通", "住宿", "學業", "健身", "服裝", "交易/投資", "娛樂", "其他"];
-const INCOME_NAMES = ["收入", "其他收入"];
+const INCOME_NAMES = [
+  { id: "inc-0", name: "收入", locked: false },
+  { id: "inc-family", name: "家人匯款", locked: false },
+  { id: "inc-work", name: "打工", locked: false },
+  { id: "inc-1", name: "其他收入", locked: true },
+];
 
 export function defaultCategories(): Category[] {
   const expenses = EXPENSE_NAMES.map((name, index) => ({
@@ -11,18 +16,40 @@ export function defaultCategories(): Category[] {
     sort: index,
     locked: name === "其他",
   }));
-  const income = INCOME_NAMES.map((name, index) => ({
-    id: `inc-${index}`,
+  const income = INCOME_NAMES.map((item, index) => ({
+    id: item.id,
     kind: "income" as const,
-    name,
+    name: item.name,
     sort: index,
-    locked: name === "其他收入",
+    locked: item.locked,
   }));
   return [...expenses, ...income];
 }
 
 export function categoriesOf(categories: Category[], kind: Kind): Category[] {
   return categories.filter((category) => category.kind === kind).sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name, "zh-Hant"));
+}
+
+const INCOME_EXTRAS = [
+  { id: "inc-family", name: "家人匯款" },
+  { id: "inc-work", name: "打工" },
+];
+
+/** Adds the income categories used by presets without renaming or removing anything already stored. */
+export function ensureIncomeCategories(categories: Category[]): { categories: Category[]; changed: boolean } {
+  let next = categories.slice();
+  let changed = false;
+  let sort = next.filter((category) => category.kind === "income" && !category.locked).reduce((max, category) => Math.max(max, category.sort), -1) + 1;
+  for (const extra of INCOME_EXTRAS) {
+    if (next.some((category) => category.kind === "income" && (category.id === extra.id || category.name === extra.name))) continue;
+    next.push({ id: extra.id, kind: "income", name: extra.name, sort });
+    sort += 1;
+    changed = true;
+  }
+  if (changed) {
+    next = next.map((category) => (category.kind === "income" && category.locked ? { ...category, sort: Math.max(category.sort, sort) } : category));
+  }
+  return { categories: next, changed };
 }
 
 export function fallbackCategory(categories: Category[], kind: Kind): Category | undefined {

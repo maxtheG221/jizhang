@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { effectiveWeeklyRemaining, incomeOvershoot, spendableIncomeCents, totalBalanceCents } from "../src/balance";
 import { buildBackup, buildCsv, isBackupStale, mergeSnapshots, shouldWarnBackup, snapshotFromBackup, validateBackup } from "../src/backup";
 import { addCategory, applyDeleteCategory, defaultCategories, planDeleteCategory } from "../src/categories";
 import { migrateSnapshot } from "../src/db";
 import { formatEUR, parseAmountToCents, sharePercents } from "../src/money";
-import { dueDates, FIXED_PRESETS, materializeRecurring, missingPresets, monthlyFixedCents, presetItem } from "../src/recurring";
+import { dueDates, FIXED_PRESETS, incomePresetItem, materializeRecurring, missingPresets, monthlyFixedCents, presetItem } from "../src/recurring";
 import { parisToday, parisWeekStart, shiftMonth, weekStartMonday } from "../src/time";
 import type { RecurringItem, Snapshot, Transaction } from "../src/types";
 import { daysLeftInWeek, discretionarySpent } from "../src/week";
@@ -30,7 +31,8 @@ function baseSnapshot(): Snapshot {
     weeklyBudgetCents: 10_000,
     recurring: [],
     recurringPosted: [],
-    suggestions: { fixed: "pending" },
+    openingBalance: null,
+    suggestions: { fixed: "pending", income: "pending" },
   };
 }
 
@@ -41,6 +43,7 @@ function recurringItem(partial: Partial<RecurringItem> & Pick<RecurringItem, "id
     categoryId: "exp-5",
     active: true,
     countsInWeeklyBudget: false,
+    kind: "expense",
     ...partial,
   };
 }
@@ -201,7 +204,7 @@ describe("backup", () => {
 
     const current = baseSnapshot();
     current.weeklyBudgetCents = 8_000;
-    current.suggestions = { fixed: "added" };
+    current.suggestions = { fixed: "added", income: "pending" };
     current.recurring = [recurringItem({ id: "preset-gym", frequency: "weekly", startDate: "2026-11-30" })];
     current.recurringPosted = ["preset-gym|2026-11-30"];
     current.transactions.push(txn({ id: "rec-preset-gym-2026-11-30", kind: "expense", categoryId: "exp-5", amountCents: 899, date: "2026-11-30", recurringId: "preset-gym", countsInWeeklyBudget: false }));
@@ -209,7 +212,7 @@ describe("backup", () => {
     const parsed = validateBackup(file);
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    expect(parsed.backup.version).toBe(2);
+    expect(parsed.backup.version).toBe(3);
     const roundTrip = snapshotFromBackup(parsed.backup);
     expect(roundTrip.weeklyBudgetCents).toBe(8_000);
     expect(roundTrip.recurring).toEqual(current.recurring);
@@ -235,6 +238,8 @@ describe("backup", () => {
     expect(migrated?.weeklyBudgetCents).toBe(10_000);
     expect(migrated?.recurring).toEqual([]);
     expect(migrated?.suggestions.fixed).toBe("pending");
+    expect(migrated?.suggestions.income).toBe("pending");
+    expect(migrated?.openingBalance).toBeNull();
   });
 
   it("merges without duplicating and replace drops local-only rows", () => {
@@ -289,6 +294,58 @@ describe("backup", () => {
     const csv = buildCsv(baseSnapshot());
     expect(csv.startsWith("\uFEFF日期;類型;分類;金額;備註")).toBe(true);
     expect(csv).toContain("2026-11-09;支出;餐飲;12,50;咖啡");
+  });
+});
+
+describe("total balance and spendable income", () => {
+  const opening = { amountCents: 200_000, date: "2026-12-01" };
+  const rows = [
+    txn({ id: "old", kind: "expense", categoryId: "exp-0", amountCents: 5_000, date: "2026-11-30" }),
+    txn({ id: "pay", kind: "income", categoryId: "inc-family", amountCents: 122_500, date: "2026-12-01" }),
+    txn({ id: "lunch", kind: "expense", categoryId: "exp-0", amountCents: 1_680, date: "2026-12-01" }),
+    txn({ id: "gym", kind: "expense", categoryId: "exp-5", amountCents: 899, date: "2026-12-01", countsInWeeklyBudget: false, recurringId: "preset-gym" }),
+  ];
+
+  it("counts every euro after the start date, and leaves earlier ones out", () => {
+    expect(totalBalanceCents(opening, rows)).toBe(200_000 + 122_500 - 1_680 - 899);
+    expect(spendableIncomeCents(opening, rows)).toBe(122_500 - 1_680);
+  });
+
+  it("caps the week at whichever is smaller, the €100 remainder or spendable income", () => {
+    expect(effectiveWeeklyRemaining(5_015, 119_655)).toBe(5_015);
+    expect(effectiveWeeklyRemaining(5_015, 2_000)).toBe(2_000);
+    expect(effectiveWeeklyRemaining(5_015, -400)).toBe(-400);
+  });
+
+  it("warns only for a manual everyday expense that would cross zero", () => {
+    expect(incomeOvershoot(opening, rows, { kind: "expense", amountCents: 200_000, date: "2026-12-04" })).toBe(200_000 - (122_500 - 1_680));
+    expect(incomeOvershoot(opening, rows, { kind: "expense", amountCents: 1_000, date: "2026-12-04" })).toBeNull();
+    expect(incomeOvershoot(opening, rows, { kind: "expense", amountCents: 200_000, date: "2026-11-01" })).toBeNull();
+    expect(incomeOvershoot(opening, rows, { kind: "income", amountCents: 200_000, date: "2026-12-04" })).toBeNull();
+    expect(incomeOvershoot(opening, rows, { kind: "expense", amountCents: 200_000, date: "2026-12-04", recurringId: "preset-gym" })).toBeNull();
+    expect(incomeOvershoot(opening, rows, { kind: "expense", amountCents: 200_000, date: "2026-12-04", countsInWeeklyBudget: false })).toBeNull();
+    expect(incomeOvershoot(null, rows, { kind: "expense", amountCents: 200_000, date: "2026-12-04" })).toBeNull();
+  });
+
+  it("offers mum's transfer on the first of the month, outside the weekly budget", () => {
+    const item = incomePresetItem(defaultCategories(), "2026-12-04");
+    expect(item).toMatchObject({
+      name: "媽媽匯款",
+      amountCents: 122_500,
+      frequency: "monthly",
+      startDate: "2026-12-01",
+      kind: "income",
+      countsInWeeklyBudget: false,
+      categoryId: "inc-family",
+    });
+    const snapshot = baseSnapshot();
+    snapshot.categories = defaultCategories();
+    snapshot.recurring = [item];
+    const filled = materializeRecurring(snapshot, "2026-12-04", 20);
+    expect(filled.added).toBe(1);
+    expect(filled.snapshot.transactions.some((txn) => txn.kind === "income" && txn.date === "2026-12-01" && txn.amountCents === 122_500)).toBe(true);
+    const again = materializeRecurring(filled.snapshot, "2026-12-04", 21);
+    expect(again.added).toBe(0);
   });
 });
 

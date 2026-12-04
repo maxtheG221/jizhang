@@ -1,6 +1,6 @@
 import { sanitizeOffer, sanitizePosted, sanitizeRecurringItem, sanitizeWeeklyBudget } from "./recurring";
 import { isRealDate } from "./time";
-import type { Backup, Category, Kind, OfferState, RecurringItem, Snapshot, Transaction } from "./types";
+import type { Backup, Category, Kind, OfferState, OpeningBalance, RecurringItem, Snapshot, Transaction } from "./types";
 import { DEFAULT_WEEKLY_BUDGET_CENTS } from "./week";
 
 export type ValidateResult = { ok: true; backup: Backup } | { ok: false; message: string };
@@ -59,7 +59,7 @@ function cleanTransaction(value: unknown): Transaction | null {
 
 export function validateBackup(input: unknown): ValidateResult {
   if (!isRecord(input)) return { ok: false, message: "這份檔案不是記帳的備份。" };
-  if (input.app !== "記帳" || (input.version !== 1 && input.version !== 2)) return { ok: false, message: "這份檔案不是記帳的備份。" };
+  if (input.app !== "記帳" || (input.version !== 1 && input.version !== 2 && input.version !== 3)) return { ok: false, message: "這份檔案不是記帳的備份。" };
   if (typeof input.exportedAt !== "string") return { ok: false, message: "備份內容不完整。" };
   if (!Array.isArray(input.categories) || !Array.isArray(input.transactions)) {
     return { ok: false, message: "備份內容不完整。" };
@@ -135,7 +135,7 @@ export function validateBackup(input: unknown): ValidateResult {
       if (!recurringItem) return { ok: false, message: "備份裡有一筆固定支出無法讀取。" };
       if (recurringIds.has(recurringItem.id)) return { ok: false, message: "備份裡有重複的固定支出。" };
       const category = categories.find((entry) => entry.id === recurringItem.categoryId);
-      if (!category || category.kind !== "expense") return { ok: false, message: "有固定支出指向不存在的分類。" };
+      if (!category || category.kind !== recurringItem.kind) return { ok: false, message: "有固定項目指向不存在的分類。" };
       recurringIds.add(recurringItem.id);
       recurring.push(recurringItem);
     }
@@ -145,9 +145,27 @@ export function validateBackup(input: unknown): ValidateResult {
   if (recurringPosted == null) return { ok: false, message: "備份裡的固定支出無法讀取。" };
 
   let fixed: OfferState = "pending";
+  let income: OfferState = "pending";
   if (input.suggestions !== undefined) {
     if (!isRecord(input.suggestions)) return { ok: false, message: "備份內容不完整。" };
     fixed = sanitizeOffer(input.suggestions.fixed);
+    income = sanitizeOffer(input.suggestions.income);
+  }
+
+  let openingBalance: OpeningBalance | null = null;
+  if (input.openingBalance !== undefined && input.openingBalance !== null) {
+    if (!isRecord(input.openingBalance)) return { ok: false, message: "備份裡的起始餘額不正確。" };
+    if (
+      typeof input.openingBalance.amountCents !== "number" ||
+      !Number.isInteger(input.openingBalance.amountCents) ||
+      input.openingBalance.amountCents < 0 ||
+      input.openingBalance.amountCents > 100_000_000_00 ||
+      typeof input.openingBalance.date !== "string" ||
+      !isRealDate(input.openingBalance.date)
+    ) {
+      return { ok: false, message: "備份裡的起始餘額不正確。" };
+    }
+    openingBalance = { amountCents: input.openingBalance.amountCents, date: input.openingBalance.date };
   }
 
   return {
@@ -164,7 +182,8 @@ export function validateBackup(input: unknown): ValidateResult {
       weeklyBudgetCents,
       recurring,
       recurringPosted,
-      suggestions: { fixed },
+      openingBalance,
+      suggestions: { fixed, income },
     },
   };
 }
@@ -183,7 +202,7 @@ export function shouldWarnBackup(transactionCount: number, lastBackupAt: number 
 export function buildBackup(snapshot: Snapshot, exportedAtMs: number): Backup {
   return {
     app: "記帳",
-    version: 2,
+    version: 3,
     exportedAt: new Date(exportedAtMs).toISOString(),
     categories: snapshot.categories,
     transactions: snapshot.transactions,
@@ -193,6 +212,7 @@ export function buildBackup(snapshot: Snapshot, exportedAtMs: number): Backup {
     weeklyBudgetCents: snapshot.weeklyBudgetCents,
     recurring: snapshot.recurring,
     recurringPosted: snapshot.recurringPosted,
+    openingBalance: snapshot.openingBalance,
     suggestions: snapshot.suggestions,
   };
 }
@@ -207,6 +227,7 @@ export function snapshotFromBackup(backup: Backup): Snapshot {
     weeklyBudgetCents: backup.weeklyBudgetCents,
     recurring: backup.recurring,
     recurringPosted: backup.recurringPosted,
+    openingBalance: backup.openingBalance,
     suggestions: backup.suggestions,
   };
 }
@@ -243,9 +264,9 @@ export function mergeSnapshots(local: Snapshot, incoming: Backup): { snapshot: S
   for (const item of incoming.recurring) {
     if (recurringIds.has(item.id)) continue;
     let categoryId = item.categoryId;
-    const category = categories.find((entry) => entry.id === categoryId && entry.kind === "expense");
+    const category = categories.find((entry) => entry.id === categoryId && entry.kind === item.kind);
     if (!category) {
-      const fallback = categories.find((entry) => entry.locked && entry.kind === "expense");
+      const fallback = categories.find((entry) => entry.locked && entry.kind === item.kind);
       if (!fallback) continue;
       categoryId = fallback.id;
     }
@@ -254,6 +275,7 @@ export function mergeSnapshots(local: Snapshot, incoming: Backup): { snapshot: S
   }
   const recurringPosted = [...new Set([...local.recurringPosted, ...incoming.recurringPosted])].sort();
   const fixed = local.suggestions.fixed !== "pending" ? local.suggestions.fixed : incoming.suggestions.fixed;
+  const income = local.suggestions.income !== "pending" ? local.suggestions.income : incoming.suggestions.income;
   return {
     snapshot: {
       categories,
@@ -264,7 +286,8 @@ export function mergeSnapshots(local: Snapshot, incoming: Backup): { snapshot: S
       weeklyBudgetCents: local.weeklyBudgetCents,
       recurring,
       recurringPosted,
-      suggestions: { fixed },
+      openingBalance: local.openingBalance ?? incoming.openingBalance,
+      suggestions: { fixed, income },
     },
     added,
   };

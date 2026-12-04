@@ -17,6 +17,12 @@ export function formatInputFromCents(cents: number): string {
   return `${euros},${frac}`;
 }
 
+export function parseOpeningCents(raw: string): number | null {
+  const trimmed = raw.trim().replace(/[€\s\u00a0\u202f]/g, "");
+  if (trimmed === "0" || trimmed === "0,00" || trimmed === "0.00" || trimmed === "0,0") return 0;
+  return parseAmountToCents(raw);
+}
+
 export function parseAmountToCents(raw: string): number | null {
   let s = raw.trim().replace(/[€\s\u00a0\u202f]/g, "").replace(/[−–—-]/g, "");
   if (!s) return null;

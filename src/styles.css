@@ -1021,6 +1021,58 @@ input { touch-action: manipulation; }
 .toggle-title { margin: 0; font-size: 15px; }
 .toggle-help { margin: 2px 0 0; color: var(--ink-soft); font-size: 12px; line-height: 1.5; }
 .recur-add { margin-top: 18px; }
+.totals {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 16px;
+  margin-top: 4px;
+}
+.total-amt { margin: 2px 0 0; font-size: 36px; line-height: 0.95; letter-spacing: -0.03em; }
+.balance-flow {
+  grid-column: 1 / -1;
+  margin: 2px 0 0;
+  color: var(--ink-soft);
+  font-size: 13px;
+  letter-spacing: 0.02em;
+}
+.balance-prompt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  margin-top: 8px;
+  padding: 14px 16px;
+  text-align: left;
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--gold);
+  background: var(--bg-elev);
+}
+.balance-prompt-title {
+  font-family: var(--serif);
+  font-size: 28px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  line-height: 1.1;
+}
+.balance-prompt .hint { margin: 0; }
+.cap-line {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.cap-line .kicker { display: block; }
+.cap-line .hint { display: block; margin-top: 4px; }
+.cap-line .num { font-size: 28px; line-height: 0.9; }
+.opening-row { width: 100%; margin-top: 16px; border-bottom: 1px solid var(--line); }
+.income-block { margin-top: 8px; }
+.income-block .btn-ghost { margin-top: 12px; }
+.backup-label { margin-top: 28px; }
 .txn-cat .tag { margin-left: 8px; }
 
 @media (min-width: 560px) {

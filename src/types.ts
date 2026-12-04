@@ -32,6 +32,12 @@ export type RecurringItem = {
   startDate: string;
   active: boolean;
   countsInWeeklyBudget: boolean;
+  kind: Kind;
+};
+
+export type OpeningBalance = {
+  amountCents: number;
+  date: string;
 };
 
 export type OfferState = "pending" | "added" | "dismissed";
@@ -45,12 +51,13 @@ export type Snapshot = {
   weeklyBudgetCents: number;
   recurring: RecurringItem[];
   recurringPosted: string[];
-  suggestions: { fixed: OfferState };
+  openingBalance: OpeningBalance | null;
+  suggestions: { fixed: OfferState; income: OfferState };
 };
 
 export type Backup = {
   app: "記帳";
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   exportedAt: string;
   categories: Category[];
   transactions: Transaction[];
@@ -60,5 +67,6 @@ export type Backup = {
   weeklyBudgetCents: number;
   recurring: RecurringItem[];
   recurringPosted: string[];
-  suggestions: { fixed: OfferState };
+  openingBalance: OpeningBalance | null;
+  suggestions: { fixed: OfferState; income: OfferState };
 };

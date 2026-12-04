@@ -1,8 +1,9 @@
+import { effectiveWeeklyRemaining, monthTotals, spendableIncomeCents, totalBalanceCents } from "./balance";
 import { shouldWarnBackup } from "./backup";
 import { categoriesOf } from "./categories";
 import { icons } from "./icons";
 import { formatEUR, sharePercents, sumCents } from "./money";
-import { frequencyLabel, missingPresets, monthlyFixedCents } from "./recurring";
+import { frequencyLabel, missingPresets, MOM_AMOUNT_CENTS, monthlyFixedCents } from "./recurring";
 import { state } from "./state";
 import type { EntrySheet, RecurringSheet } from "./state";
 import type { Kind, RecurringItem, Transaction } from "./types";
@@ -129,6 +130,7 @@ function monthView(): string {
         ${onThisMonth ? "" : `<button type="button" class="back-today" data-action="this-month">回到本月</button>`}
       </header>
       ${backupBanner()}
+      ${balanceBlock(today)}
       ${txns.length === 0 ? emptyMonth() : dashboard(txns, today)}
     </main>
   `;
@@ -157,6 +159,7 @@ function weekView(): string {
         ${onThisWeek ? "" : `<button type="button" class="back-today" data-action="this-week">回到本週</button>`}
       </header>
       ${backupBanner()}
+      ${balanceBlock(today)}
       ${weekSummary(today)}
       ${txns.length === 0 ? emptyWeek() : weekLedger(txns, today)}
     </main>
@@ -194,7 +197,52 @@ function weekSummary(today: string): string {
       </div>
       ${dailyCopy(phase, remaining, days, allowance)}
       ${fixedNote(fixed)}
+      ${spendableLine(budget - spent)}
     </section>
+  `;
+}
+
+function balanceBlock(today: string): string {
+  const opening = state.openingBalance;
+  if (!opening) {
+    return `
+      <button type="button" class="balance-prompt" data-action="edit-opening">
+        <span class="kicker">總餘額</span>
+        <span class="balance-prompt-title">設定起始餘額</span>
+        <span class="hint">記下今天手上有多少。之後的收入和支出，都會從這天算起。</span>
+      </button>
+    `;
+  }
+  const balance = totalBalanceCents(opening, state.transactions);
+  const spendable = spendableIncomeCents(opening, state.transactions);
+  const month = monthTotals(state.transactions, today.slice(0, 7));
+  return `
+    <section class="totals">
+      <div>
+        <p class="kicker">總餘額</p>
+        <p class="num total-amt ${balance < 0 ? "is-neg" : ""}">${formatEUR(balance)}</p>
+      </div>
+      <div>
+        <p class="kicker">可花收入</p>
+        <p class="num total-amt ${spendable < 0 ? "is-neg" : ""}">${formatEUR(spendable)}</p>
+      </div>
+      <p class="balance-flow">本月收入 ${formatEUR(month.income)} · 本月支出 ${formatEUR(month.expense)}</p>
+    </section>
+  `;
+}
+
+function spendableLine(weeklyRemaining: number): string {
+  if (!state.openingBalance) return "";
+  const spendable = spendableIncomeCents(state.openingBalance, state.transactions);
+  const effective = effectiveWeeklyRemaining(weeklyRemaining, spendable);
+  return `
+    <p class="cap-line">
+      <span>
+        <span class="kicker">本週還能花</span>
+        <span class="hint">每週剩 ${formatEUR(weeklyRemaining)} · 可花收入 ${formatEUR(spendable)}</span>
+      </span>
+      <span class="num ${effective < 0 ? "is-neg" : ""}">${formatEUR(effective)}</span>
+    </p>
   `;
 }
 
@@ -498,7 +546,10 @@ function settingsView(): string {
         <div class="brand-rule"></div>
       </header>
       <p class="page-kicker">設定</p>
-      <h1 class="page-title">備份</h1>
+      <h1 class="page-title">帳本</h1>
+      ${openingRow()}
+      ${incomeSettings()}
+      <h2 class="section-label backup-label">備份</h2>
       <div class="callout">換手機時，帳本不會跟著走。請把備份存到 iCloud 或檔案，到新手機再還原。iPhone 的 Safari 若一段時間沒有打開這個網頁，也可能清掉網站資料。</div>
       ${state.notice ? `<p class="notice">${esc(state.notice)}</p>` : ""}
       <button type="button" class="btn backup-cta" data-action="backup-share">備份到 iCloud／檔案</button>
@@ -513,6 +564,41 @@ function settingsView(): string {
       <p class="footnote">紀錄只存在這台裝置，不會上傳到伺服器。</p>
       <input id="import-file" type="file" accept="application/json,.json" hidden />
     </main>
+  `;
+}
+
+function openingRow(): string {
+  const opening = state.openingBalance;
+  const detail = opening ? `${formatEUR(opening.amountCents)} · ${opening.date}` : "尚未設定";
+  return `
+    <button type="button" class="settings-row opening-row" data-action="edit-opening">
+      <span>起始餘額</span>
+      <span class="num">${detail}</span>
+    </button>
+  `;
+}
+
+function incomeSettings(): string {
+  const offer =
+    state.suggestions.income === "pending"
+      ? `
+        <section class="suggest">
+          <p class="kicker">可以加入</p>
+          <h2>媽媽匯款</h2>
+          <p>每月 ${formatEUR(MOM_AMOUNT_CENTS)}，每月 1 日。這是收入，不計入每週預算，可以之後再改。</p>
+          <div class="suggest-actions">
+            <button type="button" class="btn" data-action="accept-income">加入</button>
+            <button type="button" class="btn-ghost" data-action="dismiss-income">先不要</button>
+          </div>
+        </section>
+      `
+      : "";
+  return `
+    <section class="income-block">
+      <h2 class="section-label">收入</h2>
+      ${offer}
+      <button type="button" class="btn-ghost" data-action="add-income">記一筆收入</button>
+    </section>
   `;
 }
 
@@ -543,7 +629,10 @@ function recurringView(): string {
 }
 
 function fixedTotal(items: RecurringItem[]): string {
-  const weekly = items.some((item) => item.active && item.frequency === "weekly");
+  const expenses = items.filter((item) => item.kind !== "income");
+  const weekly = expenses.some((item) => item.active && item.frequency === "weekly");
+  if (expenses.length === 0) return "";
+  items = expenses;
   return `
     <section class="fixed-total">
       <div>
@@ -584,7 +673,7 @@ function fixedOffer(presets: readonly { key: string; name: string; amountCents: 
 
 function recurringRow(item: RecurringItem): string {
   const category = state.categories.find((entry) => entry.id === item.categoryId)?.name ?? "未分類";
-  const status = `${item.countsInWeeklyBudget ? "計入每週預算" : "不計入每週預算"}${item.active ? "" : " · 已暫停"}`;
+  const status = `${item.kind === "income" ? "收入" : item.countsInWeeklyBudget ? "計入每週預算" : "不計入每週預算"}${item.active ? "" : " · 已暫停"}`;
   return `
     <article class="recur">
       <div class="recur-top">
@@ -596,7 +685,7 @@ function recurringRow(item: RecurringItem): string {
         <button type="button" class="switch" data-action="toggle-recur" data-id="${esc(item.id)}" aria-pressed="${item.active}" aria-label="${item.active ? "暫停" : "啟用"}${esc(item.name)}"><span></span></button>
       </div>
       <div class="recur-actions">
-        <button type="button" class="row-action" data-action="toggle-recur-count" data-id="${esc(item.id)}">${item.countsInWeeklyBudget ? "改為不計入" : "改為計入"}</button>
+        ${item.kind === "income" ? "" : `<button type="button" class="row-action" data-action="toggle-recur-count" data-id="${esc(item.id)}">${item.countsInWeeklyBudget ? "改為不計入" : "改為計入"}</button>`}
         <button type="button" class="row-action" data-action="edit-recur" data-id="${esc(item.id)}">修改</button>
       </div>
     </article>
@@ -638,7 +727,9 @@ function sheetLayer(opening: boolean): string {
         ? budgetSheet()
         : state.sheet.type === "weekly-budget"
           ? weeklyBudgetSheet()
-          : recurringSheet(state.sheet);
+          : state.sheet.type === "opening"
+            ? openingSheet()
+            : recurringSheet(state.sheet);
   return `<div class="overlay sheet-layer"><div class="${backClass}" data-action="close-sheet"></div><div class="${sheetClass}" role="dialog" aria-modal="true">${body}</div></div>`;
 }
 
@@ -696,8 +787,30 @@ function weeklyBudgetSheet(): string {
   `;
 }
 
+function openingSheet(): string {
+  if (state.sheet?.type !== "opening") return "";
+  return `
+    <div class="grabber"></div>
+    <div class="sheet-bar">
+      <h2>起始餘額</h2>
+      <button type="button" data-action="close-sheet">關閉</button>
+    </div>
+    <div class="amount-field">
+      <span class="ccy">€</span>
+      <input data-field="amount" data-open-focus inputmode="decimal" enterkeyhint="done" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0,00" aria-label="起始餘額" value="${esc(state.sheet.amount)}" />
+    </div>
+    <label class="field">
+      <span>從這一天起算</span>
+      <input data-field="date" type="date" value="${esc(state.sheet.date)}" />
+    </label>
+    <p class="helper">這天之前的紀錄不計入總餘額。收入會加上，所有支出，包括固定的，都會減去。</p>
+    <p class="form-error" role="alert">${esc(state.sheet.error)}</p>
+    <button type="button" class="btn" data-action="save-opening">儲存</button>
+  `;
+}
+
 function recurringSheet(sheet: RecurringSheet): string {
-  const chips = categoriesOf(state.categories, "expense")
+  const chips = categoriesOf(state.categories, sheet.kind)
     .map((category) => {
       const pressed = category.id === sheet.categoryId ? "true" : "false";
       return `<button type="button" class="chip" data-action="pick-cat" data-id="${esc(category.id)}" aria-pressed="${pressed}">${esc(category.name)}</button>`;
@@ -707,7 +820,7 @@ function recurringSheet(sheet: RecurringSheet): string {
   return `
     <div class="grabber"></div>
     <div class="sheet-bar">
-      <h2>${sheet.mode === "create" ? "固定支出" : "修改固定支出"}</h2>
+      <h2>${sheet.mode === "create" ? (sheet.kind === "income" ? "固定收入" : "固定支出") : "修改固定項目"}</h2>
       <button type="button" data-action="close-sheet">關閉</button>
     </div>
     <label class="field">
@@ -717,6 +830,10 @@ function recurringSheet(sheet: RecurringSheet): string {
     <div class="amount-field">
       <span class="ccy">€</span>
       <input data-field="amount" ${focusName ? "" : "data-open-focus"} inputmode="decimal" enterkeyhint="done" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0,00" aria-label="金額" value="${esc(sheet.amount)}" />
+    </div>
+    <div class="segment" role="group" aria-label="類型">
+      <button type="button" data-action="recur-kind" data-kind="expense" aria-pressed="${sheet.kind === "expense"}">支出</button>
+      <button type="button" data-action="recur-kind" data-kind="income" aria-pressed="${sheet.kind === "income"}">收入</button>
     </div>
     <div class="segment" role="group" aria-label="頻率">
       <button type="button" data-action="recur-freq" data-freq="weekly" aria-pressed="${sheet.frequency === "weekly"}">每週</button>
@@ -728,7 +845,7 @@ function recurringSheet(sheet: RecurringSheet): string {
       <input data-field="date" type="date" value="${esc(sheet.startDate)}" />
     </label>
     <p class="helper">每週從這天起算，每月則用這個日期。已經記過的不會重複。</p>
-    ${flagRow("counts", sheet.countsInWeeklyBudget, "計入每週預算", "關閉時，這筆不從每週預算裡扣。")}
+    ${sheet.kind === "income" ? "" : flagRow("counts", sheet.countsInWeeklyBudget, "計入每週預算", "關閉時，這筆不從每週預算裡扣。")}
     ${flagRow("active", sheet.active, "啟用", "暫停後就不再自動記帳。")}
     <p class="form-error" role="alert">${esc(sheet.error)}</p>
     <button type="button" class="btn" data-action="save-recurring">儲存</button>
@@ -795,6 +912,13 @@ function dialogLayer(): string {
     actions = `
       <button type="button" class="btn" data-action="close-dialog" data-autofocus>取消</button>
       <button type="button" class="btn-quiet" data-action="confirm-delete-recur">刪除</button>
+    `;
+  } else if (dialog.type === "over-income") {
+    title = "超過收入";
+    text = `這筆會超過你的收入 ${formatEUR(dialog.overCents)}。仍要記下嗎？`;
+    actions = `
+      <button type="button" class="btn" data-action="confirm-over-income">仍要記下</button>
+      <button type="button" class="btn-text" data-action="close-dialog" data-autofocus>取消</button>
     `;
   } else if (dialog.type === "import-choice") {
     title = "從備份還原";

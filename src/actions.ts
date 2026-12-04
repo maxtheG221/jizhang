@@ -1,8 +1,9 @@
+import { incomeOvershoot } from "./balance";
 import { buildBackup, buildCsv, mergeSnapshots, snapshotFromBackup, validateBackup } from "./backup";
 import { addCategory, applyDeleteCategory, categoriesOf, planDeleteCategory, renameCategory } from "./categories";
 import { persist } from "./db";
-import { formatInputFromCents, parseAmountToCents } from "./money";
-import { categoryIdByName, materializeRecurring, missingPresets, presetItem, setRecurringCounts } from "./recurring";
+import { formatInputFromCents, parseAmountToCents, parseOpeningCents } from "./money";
+import { categoryIdByName, incomePresetItem, materializeRecurring, missingPresets, presetItem, setRecurringCounts } from "./recurring";
 import { render, resizeAmount } from "./render";
 import { assignSnapshot, snapshotFromState, state } from "./state";
 import type { RecurringSheet } from "./state";
@@ -103,7 +104,8 @@ function openRecurring(partial: Partial<RecurringSheet> = {}): void {
     frequency: partial.frequency ?? "monthly",
     startDate: partial.startDate ?? parisToday(),
     active: partial.active ?? true,
-    countsInWeeklyBudget: partial.countsInWeeklyBudget ?? false,
+    countsInWeeklyBudget: partial.kind === "income" ? false : (partial.countsInWeeklyBudget ?? false),
+    kind: partial.kind ?? "expense",
     error: "",
   };
   render();
@@ -122,10 +124,37 @@ function openRecurringEdit(id: string): void {
     startDate: item.startDate,
     active: item.active,
     countsInWeeklyBudget: item.countsInWeeklyBudget,
+    kind: item.kind,
   });
 }
 
-async function saveEntry(): Promise<void> {
+function openOpening(): void {
+  const current = state.openingBalance;
+  state.sheet = {
+    type: "opening",
+    amount: current ? formatInputFromCents(current.amountCents) : "",
+    date: current?.date ?? parisToday(),
+    error: "",
+  };
+  render();
+}
+
+function openIncome(): void {
+  state.view = "month";
+  state.sheet = {
+    type: "entry",
+    mode: "create",
+    kind: "income",
+    amount: "",
+    categoryId: categoryIdByName(state.categories, "家人匯款", "income"),
+    note: "",
+    date: parisToday(),
+    error: "",
+  };
+  render();
+}
+
+async function saveEntry(bypass = false): Promise<void> {
   if (writing || state.sheet?.type !== "entry") return;
   const sheet = state.sheet;
   const cents = parseAmountToCents(sheet.amount);
@@ -143,6 +172,22 @@ async function saveEntry(): Promise<void> {
     sheet.error = "請選擇日期。";
     render();
     return;
+  }
+  const existing = sheet.mode === "edit" ? state.transactions.find((item) => item.id === sheet.id) : undefined;
+  if (!bypass) {
+    const over = incomeOvershoot(state.openingBalance, state.transactions, {
+      id: sheet.id,
+      kind: sheet.kind,
+      amountCents: cents,
+      date: sheet.date,
+      recurringId: existing?.recurringId,
+      countsInWeeklyBudget: existing?.countsInWeeklyBudget,
+    });
+    if (over != null) {
+      state.dialog = { type: "over-income", overCents: over };
+      render();
+      return;
+    }
   }
   writing = true;
   try {
@@ -174,6 +219,47 @@ async function saveEntry(): Promise<void> {
     state.view = "month";
     state.sheet = null;
     render(0);
+    await commit();
+  } finally {
+    writing = false;
+  }
+}
+
+async function acceptIncome(): Promise<void> {
+  if (writing || state.suggestions.income === "added") return;
+  writing = true;
+  try {
+    const today = parisToday();
+    if (!state.recurring.some((item) => item.id === "preset-mom" || item.name === "媽媽匯款")) {
+      state.recurring.push(incomePresetItem(state.categories, today));
+    }
+    state.suggestions = { ...state.suggestions, income: "added" };
+    syncRecurring();
+    render();
+    await commit();
+  } finally {
+    writing = false;
+  }
+}
+
+async function saveOpening(): Promise<void> {
+  if (writing || state.sheet?.type !== "opening") return;
+  const cents = parseOpeningCents(state.sheet.amount);
+  if (cents == null) {
+    state.sheet.error = "請輸入金額，例如 2.000,00。";
+    render();
+    return;
+  }
+  if (!isRealDate(state.sheet.date)) {
+    state.sheet.error = "請選擇日期。";
+    render();
+    return;
+  }
+  writing = true;
+  try {
+    state.openingBalance = { amountCents: cents, date: state.sheet.date };
+    state.sheet = null;
+    render();
     await commit();
   } finally {
     writing = false;
@@ -219,7 +305,7 @@ async function saveRecurring(): Promise<void> {
     render();
     return;
   }
-  if (!state.categories.some((category) => category.id === sheet.categoryId && category.kind === "expense")) {
+  if (!state.categories.some((category) => category.id === sheet.categoryId && category.kind === sheet.kind)) {
     sheet.error = "請選擇分類。";
     render();
     return;
@@ -240,7 +326,8 @@ async function saveRecurring(): Promise<void> {
         frequency: sheet.frequency,
         startDate: sheet.startDate,
         active: sheet.active,
-        countsInWeeklyBudget: sheet.countsInWeeklyBudget,
+        countsInWeeklyBudget: sheet.kind === "income" ? false : sheet.countsInWeeklyBudget,
+        kind: sheet.kind,
       });
     } else {
       const item = state.recurring.find((entry) => entry.id === sheet.id);
@@ -251,7 +338,8 @@ async function saveRecurring(): Promise<void> {
       item.frequency = sheet.frequency;
       item.startDate = sheet.startDate;
       item.active = sheet.active;
-      assignSnapshot(setRecurringCounts(data(), item.id, sheet.countsInWeeklyBudget));
+      item.kind = sheet.kind;
+      assignSnapshot(setRecurringCounts(data(), item.id, sheet.kind === "income" ? false : sheet.countsInWeeklyBudget));
     }
     syncRecurring();
     state.sheet = null;
@@ -270,7 +358,7 @@ async function acceptFixed(): Promise<void> {
     for (const preset of missingPresets(state.recurring)) {
       state.recurring.push(presetItem(preset, state.categories, today));
     }
-    state.suggestions = { fixed: "added" };
+    state.suggestions = { ...state.suggestions, fixed: "added" };
     syncRecurring();
     state.view = "recurring";
     render(0);
@@ -359,6 +447,8 @@ function readSheetField(target: EventTarget | null): void {
     state.sheet.name = target.value;
   } else if (field === "date" && state.sheet.type === "recurring") {
     state.sheet.startDate = target.value;
+  } else if (field === "date" && state.sheet.type === "opening") {
+    state.sheet.date = target.value;
   }
 }
 
@@ -418,6 +508,8 @@ export function bind(root: HTMLElement): void {
     if (action === "edit-txn" && target.dataset.id) return openEdit(target.dataset.id);
     if (action === "edit-budget") return openBudget();
     if (action === "edit-weekly-budget") return openWeeklyBudget();
+    if (action === "edit-opening") return openOpening();
+    if (action === "add-income") return openIncome();
     if (action === "add-recurring") return openRecurring();
     if (action === "edit-recur" && target.dataset.id) return openRecurringEdit(target.dataset.id);
     if (action === "accept-fixed") {
@@ -425,9 +517,31 @@ export function bind(root: HTMLElement): void {
       return;
     }
     if (action === "dismiss-fixed") {
-      state.suggestions = { fixed: "dismissed" };
+      state.suggestions = { ...state.suggestions, fixed: "dismissed" };
       render();
       void commit();
+      return;
+    }
+    if (action === "accept-income") {
+      void acceptIncome();
+      return;
+    }
+    if (action === "dismiss-income") {
+      state.suggestions = { ...state.suggestions, income: "dismissed" };
+      render();
+      void commit();
+      return;
+    }
+    if (action === "recur-kind" && state.sheet?.type === "recurring") {
+      const kind = target.dataset.kind;
+      if (kind !== "expense" && kind !== "income") return;
+      const sheet = state.sheet;
+      sheet.kind = kind;
+      if (kind === "income") sheet.countsInWeeklyBudget = false;
+      if (!state.categories.some((category) => category.id === sheet.categoryId && category.kind === kind)) {
+        sheet.categoryId = categoryIdByName(state.categories, kind === "income" ? "家人匯款" : "其他", kind);
+      }
+      render();
       return;
     }
     if (action === "toggle-recur" && target.dataset.id) {
@@ -496,6 +610,15 @@ export function bind(root: HTMLElement): void {
     }
     if (action === "save-weekly-budget") {
       void saveWeeklyBudget();
+      return;
+    }
+    if (action === "save-opening") {
+      void saveOpening();
+      return;
+    }
+    if (action === "confirm-over-income") {
+      state.dialog = null;
+      void saveEntry(true);
       return;
     }
     if (action === "save-recurring") {
@@ -689,6 +812,7 @@ export function bind(root: HTMLElement): void {
     if (state.sheet.type === "entry") void saveEntry();
     else if (state.sheet.type === "budget") void saveBudget();
     else if (state.sheet.type === "weekly-budget") void saveWeeklyBudget();
+    else if (state.sheet.type === "opening") void saveOpening();
     else void saveRecurring();
   });
 }

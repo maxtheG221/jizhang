@@ -1,4 +1,4 @@
-import type { Backup, Category, Frequency, Kind, RecurringItem, Snapshot, Transaction } from "./types";
+import type { Backup, Category, Frequency, Kind, OpeningBalance, RecurringItem, Snapshot, Transaction } from "./types";
 import { DEFAULT_WEEKLY_BUDGET_CENTS } from "./week";
 
 export type EntrySheet = {
@@ -36,16 +36,25 @@ export type RecurringSheet = {
   startDate: string;
   active: boolean;
   countsInWeeklyBudget: boolean;
+  kind: Kind;
   error: string;
 };
 
-export type Sheet = EntrySheet | BudgetSheet | WeeklyBudgetSheet | RecurringSheet | null;
+export type OpeningSheet = {
+  type: "opening";
+  amount: string;
+  date: string;
+  error: string;
+};
+
+export type Sheet = EntrySheet | BudgetSheet | WeeklyBudgetSheet | RecurringSheet | OpeningSheet | null;
 
 export type Dialog =
   | null
   | { type: "delete-txn"; id: string }
   | { type: "delete-cat"; id: string; count: number; fallbackName: string; name: string }
   | { type: "delete-recur"; id: string; name: string }
+  | { type: "over-income"; overCents: number }
   | { type: "import-choice"; backup: Backup }
   | { type: "alert"; title: string; text: string };
 
@@ -66,6 +75,7 @@ export type AppState = {
   weeklyBudgetCents: number;
   recurring: RecurringItem[];
   recurringPosted: string[];
+  openingBalance: OpeningBalance | null;
   suggestions: Snapshot["suggestions"];
   sheet: Sheet;
   dialog: Dialog;
@@ -89,7 +99,8 @@ export const state: AppState = {
   weeklyBudgetCents: DEFAULT_WEEKLY_BUDGET_CENTS,
   recurring: [],
   recurringPosted: [],
-  suggestions: { fixed: "pending" },
+  openingBalance: null,
+  suggestions: { fixed: "pending", income: "pending" },
   sheet: null,
   dialog: null,
   notice: "",
@@ -106,6 +117,7 @@ export function assignSnapshot(snapshot: Snapshot): void {
   state.weeklyBudgetCents = snapshot.weeklyBudgetCents;
   state.recurring = snapshot.recurring;
   state.recurringPosted = snapshot.recurringPosted;
+  state.openingBalance = snapshot.openingBalance;
   state.suggestions = snapshot.suggestions;
 }
 
@@ -119,6 +131,7 @@ export function snapshotFromState(): Snapshot {
     weeklyBudgetCents: state.weeklyBudgetCents,
     recurring: state.recurring,
     recurringPosted: state.recurringPosted,
+    openingBalance: state.openingBalance,
     suggestions: state.suggestions,
   };
 }

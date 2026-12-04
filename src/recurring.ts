@@ -1,6 +1,6 @@
 import { fallbackCategory } from "./categories";
 import { isRealDate, weekStartMonday, shiftISO } from "./time";
-import type { Category, Frequency, OfferState, RecurringItem, Snapshot, Transaction } from "./types";
+import type { Category, Frequency, Kind, OfferState, RecurringItem, Snapshot, Transaction } from "./types";
 
 export type FixedPreset = {
   key: "gym" | "revolut" | "grok" | "phone" | "youtube";
@@ -54,7 +54,10 @@ export function sanitizeRecurringItem(value: unknown): RecurringItem | null {
   if (typeof value.categoryId !== "string" || !value.categoryId || value.categoryId.length > 80) return null;
   if (value.frequency !== "weekly" && value.frequency !== "monthly") return null;
   if (typeof value.startDate !== "string" || !isRealDate(value.startDate)) return null;
-  if (typeof value.active !== "boolean" || typeof value.countsInWeeklyBudget !== "boolean") return null;
+  if (typeof value.active !== "boolean") return null;
+  if (value.kind !== undefined && value.kind !== "expense" && value.kind !== "income") return null;
+  const kind: Kind = value.kind === "income" ? "income" : "expense";
+  if (kind === "expense" && typeof value.countsInWeeklyBudget !== "boolean") return null;
   return {
     id: value.id,
     name,
@@ -63,7 +66,8 @@ export function sanitizeRecurringItem(value: unknown): RecurringItem | null {
     frequency: value.frequency,
     startDate: value.startDate,
     active: value.active,
-    countsInWeeklyBudget: value.countsInWeeklyBudget,
+    countsInWeeklyBudget: kind === "income" ? false : value.countsInWeeklyBudget === true,
+    kind,
   };
 }
 
@@ -114,8 +118,24 @@ export function dueDates(item: Pick<RecurringItem, "frequency" | "startDate">, t
   return dates;
 }
 
-export function categoryIdByName(categories: Category[], name: string): string {
-  return categories.find((category) => category.kind === "expense" && category.name === name)?.id ?? fallbackCategory(categories, "expense")?.id ?? "";
+export function categoryIdByName(categories: Category[], name: string, kind: Kind = "expense"): string {
+  return categories.find((category) => category.kind === kind && category.name === name)?.id ?? fallbackCategory(categories, kind)?.id ?? "";
+}
+
+export const MOM_AMOUNT_CENTS = 122_500;
+
+export function incomePresetItem(categories: Category[], todayIso: string): RecurringItem {
+  return {
+    id: "preset-mom",
+    name: "媽媽匯款",
+    amountCents: MOM_AMOUNT_CENTS,
+    categoryId: categoryIdByName(categories, "家人匯款", "income"),
+    frequency: "monthly",
+    startDate: `${todayIso.slice(0, 7)}-01`,
+    active: true,
+    countsInWeeklyBudget: false,
+    kind: "income",
+  };
 }
 
 export function presetItem(preset: FixedPreset, categories: Category[], todayIso: string): RecurringItem {
@@ -132,6 +152,7 @@ export function presetItem(preset: FixedPreset, categories: Category[], todayIso
     startDate: preset.frequency === "weekly" ? weekStartMonday(todayIso) : todayIso,
     active: true,
     countsInWeeklyBudget: false,
+    kind: "expense",
   };
 }
 
@@ -147,8 +168,8 @@ export function monthlyEquivalentCents(item: Pick<RecurringItem, "amountCents" |
   return Math.round((item.amountCents * 52) / 12);
 }
 
-export function monthlyFixedCents(items: readonly Pick<RecurringItem, "amountCents" | "frequency" | "active">[]): number {
-  return items.filter((item) => item.active).reduce((sum, item) => sum + monthlyEquivalentCents(item), 0);
+export function monthlyFixedCents(items: readonly (Pick<RecurringItem, "amountCents" | "frequency" | "active"> & { kind?: Kind })[]): number {
+  return items.filter((item) => item.active && item.kind !== "income").reduce((sum, item) => sum + monthlyEquivalentCents(item), 0);
 }
 
 export function setRecurringCounts(snapshot: Snapshot, id: string, counts: boolean): Snapshot {
@@ -185,15 +206,16 @@ export function materializeRecurring(snapshot: Snapshot, todayIso: string, now: 
         if (date < todayIso) remember(key);
         continue;
       }
-      const categoryOk = next.categories.some((category) => category.id === item.categoryId && category.kind === "expense");
-      const categoryId = categoryOk ? item.categoryId : fallbackCategory(next.categories, "expense")?.id;
+      const kind: Kind = item.kind === "income" ? "income" : "expense";
+      const categoryOk = next.categories.some((category) => category.id === item.categoryId && category.kind === kind);
+      const categoryId = categoryOk ? item.categoryId : fallbackCategory(next.categories, kind)?.id;
       if (!categoryId) {
         remember(key);
         continue;
       }
       const txn: Transaction = {
         id: txnId,
-        kind: "expense",
+        kind,
         amountCents: item.amountCents,
         categoryId,
         note: item.name,
@@ -201,7 +223,7 @@ export function materializeRecurring(snapshot: Snapshot, todayIso: string, now: 
         createdAt: now,
         updatedAt: now,
         recurringId: item.id,
-        countsInWeeklyBudget: item.countsInWeeklyBudget,
+        countsInWeeklyBudget: kind === "income" ? false : item.countsInWeeklyBudget,
       };
       next.transactions.push(txn);
       ids.add(txnId);
